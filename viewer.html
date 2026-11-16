@@ -2,40 +2,166 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>RemoteShare</title>
 <style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: #0e0f12; color: #e2e3e6;
-               font: 14px -apple-system, Segoe UI, Roboto, sans-serif; overflow: hidden; }
-  #bar { height: 36px; display: flex; align-items: center; gap: 12px;
-         padding: 0 12px; background: #202228; border-bottom: 1px solid #2c2f36; }
-  #dot { width: 11px; height: 11px; border-radius: 50%; background: #d29922; flex: none; }
-  #dot.on { background: #3fb950; }
-  #status { font-weight: 500; }
-  #stats { margin-left: auto; color: #9496a0; font-variant-numeric: tabular-nums; }
-  #stage { position: relative; width: 100%; height: calc(100% - 36px); background: #0e0f12; }
-  video { width: 100%; height: 100%; object-fit: contain; display: block;
-          background: #0e0f12; outline: none; cursor: default; }
-  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column;
-             align-items: center; justify-content: center; gap: 10px; text-align: center;
-             pointer-events: none; }
+  :root {
+    color-scheme: dark;
+    --bg: #0d0e11; --panel: #16181d; --panel2: #1b1e24; --line: #262a32;
+    --txt: #e7e8ec; --muted: #9aa0ab; --accent: #4c8dff; --green: #3fb950;
+    --amber: #d6a521; --red: #f05d5d; --key: #23262e; --key-h: #2d313b;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column; overflow: hidden; background: var(--bg);
+    color: var(--txt); font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+
+  /* ---- top bar ---- */
+  #bar {
+    flex: none; height: 46px; display: flex; align-items: center; gap: 10px;
+    padding: 0 10px; background: var(--panel); border-bottom: 1px solid var(--line); z-index: 30;
+  }
+  #state { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #dot { width: 10px; height: 10px; border-radius: 50%; background: var(--amber); flex: none;
+         box-shadow: 0 0 0 0 rgba(63,185,80,.5); }
+  #dot.on { background: var(--green); animation: pulse 2s infinite; }
+  #dot.bad { background: var(--red); }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(63,185,80,.45);} 70%{ box-shadow:0 0 0 7px rgba(63,185,80,0);} 100%{box-shadow:0 0 0 0 rgba(63,185,80,0);} }
+  #status { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #stats { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap;
+           margin-left: 6px; font-size: 12px; }
+  #stats.hide { display: none; }
+  .spacer { margin-left: auto; }
+  #tools { display: flex; align-items: center; gap: 6px; }
+
+  .btn {
+    width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center;
+    background: transparent; border: 1px solid transparent; border-radius: 8px; color: var(--muted);
+    cursor: pointer; transition: background .12s, color .12s, border-color .12s;
+  }
+  .btn:hover { background: var(--key); color: var(--txt); }
+  .btn.on { background: rgba(76,141,255,.16); border-color: rgba(76,141,255,.5); color: #cfe0ff; }
+  .btn svg { width: 18px; height: 18px; display: block; }
+
+  /* ---- stage / video ---- */
+  #stage { position: relative; flex: 1 1 auto; min-height: 0; background: var(--bg); }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; background: var(--bg); outline: none; }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 12px; text-align: center; pointer-events: none; padding: 20px;
+  }
   #overlay.hidden { display: none; }
-  #overlay h1 { font-size: 20px; font-weight: 600; margin: 0; }
-  #overlay p { margin: 0; color: #9496a0; }
+  #spin { width: 34px; height: 34px; border: 3px solid var(--line); border-top-color: var(--accent);
+          border-radius: 50%; animation: spin 1s linear infinite; }
+  #overlay.err #spin { display: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #overlay h1 { font-size: 18px; font-weight: 650; margin: 0; }
+  #overlay p { margin: 0; color: var(--muted); max-width: 320px; }
+
+  /* ---- popovers ---- */
+  .pop {
+    position: absolute; top: 52px; right: 8px; width: min(320px, calc(100vw - 16px));
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: 0 16px 40px rgba(0,0,0,.5); padding: 10px; z-index: 40; display: none;
+  }
+  .pop.show { display: block; }
+  .pop h3 { margin: 2px 4px 8px; font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+  .hkgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .hk {
+    display: flex; flex-direction: column; gap: 2px; align-items: flex-start; text-align: left;
+    background: var(--key); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px;
+    color: var(--txt); cursor: pointer; font-size: 12px; transition: background .1s;
+  }
+  .hk:hover { background: var(--key-h); }
+  .hk b { font-size: 13px; }
+  .hk span { color: var(--muted); font-size: 11px; }
+  textarea#typebox {
+    width: 100%; height: 86px; resize: none; background: var(--bg); color: var(--txt);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px; font: inherit; user-select: text;
+  }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .row .hint { color: var(--muted); font-size: 11px; }
+  .send { margin-left: auto; background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+          padding: 8px 14px; font: inherit; font-weight: 600; cursor: pointer; }
+  .send:hover { filter: brightness(1.08); }
+
+  /* ---- on-screen keyboard ---- */
+  #osk { flex: none; background: var(--panel); border-top: 1px solid var(--line);
+         padding: 7px 8px calc(7px + env(safe-area-inset-bottom)); display: none; z-index: 30; }
+  #osk.show { display: block; }
+  .krow { display: flex; gap: 5px; margin-bottom: 5px; }
+  .krow:last-child { margin-bottom: 0; }
+  .key {
+    flex: 1 1 0; min-width: 0; height: 38px; display: flex; align-items: center; justify-content: center;
+    background: var(--key); border: 1px solid var(--line); border-radius: 7px; color: var(--txt);
+    font-size: 13px; cursor: pointer; user-select: none; transition: background .08s, transform .04s;
+  }
+  .key:hover { background: var(--key-h); }
+  .key:active { transform: translateY(1px); background: #343842; }
+  .key.wide { flex-grow: 1.7; }
+  .key.space { flex-grow: 7; }
+  .key.fn { height: 30px; font-size: 11px; color: var(--muted); }
+  .key.mod.on { background: rgba(76,141,255,.22); border-color: rgba(76,141,255,.6); color: #dbe7ff; }
+  @media (max-width: 680px) {
+    #stats { display: none; }
+    .key { height: 34px; font-size: 12px; }
+    #osk .fnrow { display: none; }
+  }
 </style>
 </head>
 <body>
   <div id="bar">
-    <span id="dot"></span>
-    <span id="status">Connecting…</span>
+    <div id="state">
+      <span id="dot"></span>
+      <span id="status">Connecting…</span>
+    </div>
     <span id="stats"></span>
+    <div class="spacer"></div>
+    <div id="tools">
+      <button class="btn" id="btnKbd"  title="On-screen keyboard">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h0M10 9h0M14 9h0M18 9h0M6 13h0M18 13h0M8 16h8" stroke-linecap="round"/></svg>
+      </button>
+      <button class="btn" id="btnHot"  title="Shortcuts / hotkeys">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg>
+      </button>
+      <button class="btn" id="btnType" title="Type / paste text">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7V5h16v2M9 19h6M12 5v14"/></svg>
+      </button>
+      <button class="btn" id="btnStats" title="Toggle stats">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+      </button>
+      <button class="btn" id="btnFull" title="Fullscreen">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5"/></svg>
+      </button>
+    </div>
   </div>
+
   <div id="stage">
     <video id="video" autoplay playsinline tabindex="0"></video>
-    <div id="overlay"><h1>Connecting…</h1><p>Waiting for the host to come online.</p></div>
+    <div id="overlay"><div id="spin"></div><h1>Connecting…</h1><p>Waiting for the host to come online.</p></div>
   </div>
+
+  <!-- hotkeys popover -->
+  <div class="pop" id="popHot">
+    <h3>Send a shortcut to the host</h3>
+    <div class="hkgrid" id="hkgrid"></div>
+  </div>
+
+  <!-- type text popover -->
+  <div class="pop" id="popType">
+    <h3>Type text on the host</h3>
+    <textarea id="typebox" placeholder="Type or paste text, then Send…" spellcheck="false"></textarea>
+    <div class="row">
+      <span class="hint">Sends keystrokes (US layout).</span>
+      <button class="send" id="sendText">Send</button>
+    </div>
+  </div>
+
+  <!-- on-screen keyboard -->
+  <div id="osk"></div>
 
 <script>
 const video = document.getElementById('video');
@@ -46,29 +172,31 @@ const overlay = document.getElementById('overlay');
 
 let pc = null, dc = null, ws = null;
 let ICE = [{ urls: 'stun:stun.l.google.com:19302' }];   // overwritten from /config
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-function setStatus(text, on) { statusEl.textContent = text; dot.classList.toggle('on', !!on); }
-function showOverlay(title, sub) {
+function setStatus(text, cls) {
+  statusEl.textContent = text;
+  dot.className = cls === 'on' ? 'on' : cls === 'bad' ? 'bad' : '';
+}
+function showOverlay(title, sub, err) {
   overlay.classList.remove('hidden');
+  overlay.classList.toggle('err', !!err);
   overlay.querySelector('h1').textContent = title;
   overlay.querySelector('p').textContent = sub || '';
 }
 function hideOverlay() { overlay.classList.add('hidden'); }
 
-// ---- signalling ----
+/* ---------- signalling + WebRTC (unchanged fast path) ---------- */
 function connectSignal() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(`${proto}://${location.host}/ws?role=viewer`);
   ws.onopen = () => start();
-  ws.onclose = () => { setStatus('Signal lost — reconnecting…', false); setTimeout(connectSignal, 1500); };
+  ws.onclose = () => { setStatus('Signal lost — reconnecting…', 'bad'); setTimeout(connectSignal, 1500); };
   ws.onmessage = async (ev) => {
     const data = JSON.parse(ev.data);
-    if (data.type === 'answer') {
-      await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
-    }
+    if (data.type === 'answer') await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
   };
 }
-
 function waitIceComplete(pc) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise(res => {
@@ -76,50 +204,39 @@ function waitIceComplete(pc) {
     pc.addEventListener('icegatheringstatechange', check);
   });
 }
-
 function hasTurn(servers) {
-  return servers.some(s => {
-    const arr = Array.isArray(s.urls) ? s.urls : [s.urls];
-    return arr.some(u => String(u).startsWith('turn:'));
-  });
+  return servers.some(s => { const a = Array.isArray(s.urls) ? s.urls : [s.urls]; return a.some(u => String(u).startsWith('turn:')); });
 }
-
 async function start() {
   if (pc) { try { pc.close(); } catch (e) {} }
-  // With TURN configured we always relay anyway, so go relay-only: skip the
-  // direct candidate pairs that just time out, and connect in ~1s.
   const policy = hasTurn(ICE) ? 'relay' : 'all';
   pc = new RTCPeerConnection({ iceServers: ICE, iceTransportPolicy: policy });
-
   pc.addTransceiver('video', { direction: 'recvonly' });
   pc.addTransceiver('audio', { direction: 'recvonly' });
   dc = pc.createDataChannel('control', { ordered: true });
 
   pc.ontrack = (ev) => {
     video.srcObject = ev.streams[0];
-    video.play().catch(() => {
-      document.addEventListener('pointerdown', () => video.play(), { once: true });
-    });
+    video.play().catch(() => { document.addEventListener('pointerdown', () => video.play(), { once: true }); });
   };
   pc.onconnectionstatechange = () => {
     const s = pc.connectionState;
-    if (s === 'connected') { setStatus('Connected', true); hideOverlay(); video.focus(); }
-    else if (s === 'connecting') setStatus('Connecting…', false);
-    else if (s === 'failed') { setStatus('Connection failed', false); showOverlay('Connection failed', 'Could not establish a direct link (NAT/firewall). A TURN server may be needed.'); }
-    else if (s === 'disconnected' || s === 'closed') { setStatus('Disconnected', false); showOverlay('Disconnected', 'The host went away. Waiting…'); }
+    if (s === 'connected') { setStatus('Connected', 'on'); hideOverlay(); video.focus(); }
+    else if (s === 'connecting') setStatus('Connecting…', '');
+    else if (s === 'failed') { setStatus('Connection failed', 'bad'); showOverlay('Connection failed', 'Could not reach the host (NAT/TURN). Check the relay is running with TURN.', true); }
+    else if (s === 'disconnected' || s === 'closed') { setStatus('Disconnected', 'bad'); showOverlay('Disconnected', 'The host went away. Waiting…', true); }
   };
-
-  setStatus('Negotiating…', false);
+  setStatus('Negotiating…', '');
   await pc.setLocalDescription(await pc.createOffer());
   await waitIceComplete(pc);
   ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }));
 }
 
-// ---- input -> data channel ----
+/* ---------- control channel ---------- */
 function dcOpen() { return dc && dc.readyState === 'open'; }
-function sendCtl(obj) { if (dcOpen()) dc.send(JSON.stringify(obj)); }
+function sendCtl(o) { if (dcOpen()) dc.send(JSON.stringify(o)); }
 
-// Map a pointer event to normalized [0,1] coords inside the (letterboxed) video.
+/* ---------- mouse ---------- */
 function normPos(e) {
   const r = video.getBoundingClientRect();
   const vw = video.videoWidth, vh = video.videoHeight;
@@ -131,68 +248,171 @@ function normPos(e) {
   if (x < 0 || x > 1 || y < 0 || y > 1) return null;
   return { x, y };
 }
-
 let pendingMove = null;
 video.addEventListener('mousemove', (e) => { const p = normPos(e); if (p) pendingMove = p; });
-function moveLoop() {
-  if (pendingMove && dcOpen()) { sendCtl({ t: 'mm', x: pendingMove.x, y: pendingMove.y }); pendingMove = null; }
-  requestAnimationFrame(moveLoop);
-}
-requestAnimationFrame(moveLoop);
-
-video.addEventListener('mousedown', (e) => {
-  const p = normPos(e); if (!p) return;
-  e.preventDefault(); sendCtl({ t: 'mm', x: p.x, y: p.y }); pendingMove = null;
-  sendCtl({ t: 'md', b: e.button, x: p.x, y: p.y });
-});
-video.addEventListener('mouseup', (e) => {
-  const p = normPos(e); if (!p) return;
-  e.preventDefault(); sendCtl({ t: 'mu', b: e.button, x: p.x, y: p.y });
-});
+(function moveLoop(){ if (pendingMove && dcOpen()) { sendCtl({ t:'mm', x:pendingMove.x, y:pendingMove.y }); pendingMove = null; } requestAnimationFrame(moveLoop); })();
+video.addEventListener('mousedown', (e) => { const p = normPos(e); if (!p) return; e.preventDefault(); sendCtl({ t:'mm', x:p.x, y:p.y }); pendingMove = null; sendCtl({ t:'md', b:e.button, x:p.x, y:p.y }); });
+video.addEventListener('mouseup',   (e) => { const p = normPos(e); if (!p) return; e.preventDefault(); sendCtl({ t:'mu', b:e.button, x:p.x, y:p.y }); });
 video.addEventListener('contextmenu', (e) => e.preventDefault());
-video.addEventListener('wheel', (e) => {
-  if (!normPos(e)) return;
-  e.preventDefault();
-  sendCtl({ t: 'scroll', dx: Math.sign(e.deltaX), dy: -Math.sign(e.deltaY) });
-}, { passive: false });
+video.addEventListener('wheel', (e) => { if (!normPos(e)) return; e.preventDefault(); sendCtl({ t:'scroll', dx:Math.sign(e.deltaX), dy:-Math.sign(e.deltaY) }); }, { passive:false });
 
-// Keyboard: forward everything while the page is focused.
-window.addEventListener('keydown', (e) => { if (dcOpen()) { e.preventDefault(); sendCtl({ t: 'kd', code: e.code }); } });
-window.addEventListener('keyup',   (e) => { if (dcOpen()) { e.preventDefault(); sendCtl({ t: 'ku', code: e.code }); } });
+/* ---------- physical keyboard forwarding ---------- */
+function typingInUI() { const el = document.activeElement; return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable); }
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Escape' && anyPopOpen()) { closeAll(); e.preventDefault(); return; }
+  if (typingInUI()) return;
+  if (dcOpen()) { e.preventDefault(); sendCtl({ t:'kd', code:e.code }); }
+});
+window.addEventListener('keyup', (e) => { if (typingInUI()) return; if (dcOpen()) { e.preventDefault(); sendCtl({ t:'ku', code:e.code }); } });
 
-// ---- live stats ----
+/* ---------- key helpers (used by hotkeys, OSK, type) ---------- */
+const armed = new Set();                             // sticky modifiers from the OSK
+function pressKey(code) {
+  const mods = [...armed];
+  mods.forEach(m => sendCtl({ t:'kd', code:m }));
+  sendCtl({ t:'kd', code }); sendCtl({ t:'ku', code });
+  mods.reverse().forEach(m => sendCtl({ t:'ku', code:m }));
+}
+async function sendCombo(codes) {
+  for (const c of codes) { sendCtl({ t:'kd', code:c }); await sleep(8); }
+  await sleep(45);
+  for (const c of [...codes].reverse()) { sendCtl({ t:'ku', code:c }); await sleep(8); }
+}
+
+/* ---------- hotkeys ---------- */
+const HOTKEYS = [
+  { b:'⌘ Space',   s:'Spotlight',     codes:['MetaLeft','Space'] },
+  { b:'⌘ Tab',     s:'Switch app',    codes:['MetaLeft','Tab'] },
+  { b:'⌘ C',       s:'Copy',          codes:['MetaLeft','KeyC'] },
+  { b:'⌘ V',       s:'Paste',         codes:['MetaLeft','KeyV'] },
+  { b:'⌘ W',       s:'Close window',  codes:['MetaLeft','KeyW'] },
+  { b:'⌘ Q',       s:'Quit app',      codes:['MetaLeft','KeyQ'] },
+  { b:'⌘⇧ 4',      s:'Screenshot',    codes:['MetaLeft','ShiftLeft','Digit4'] },
+  { b:'⌃⌘ Q',      s:'Lock screen',   codes:['ControlLeft','MetaLeft','KeyQ'] },
+  { b:'Esc',       s:'Escape',        codes:['Escape'] },
+  { b:'⌃⌥⌦',       s:'Ctrl+Alt+Del',  codes:['ControlLeft','AltLeft','Delete'] },
+];
+const hkgrid = document.getElementById('hkgrid');
+HOTKEYS.forEach(h => {
+  const el = document.createElement('button');
+  el.className = 'hk nofocus';
+  el.innerHTML = `<b>${h.b}</b><span>${h.s}</span>`;
+  el.addEventListener('click', () => sendCombo(h.codes));
+  hkgrid.appendChild(el);
+});
+
+/* ---------- on-screen keyboard ---------- */
+const FN = [['esc','Escape'],['F1','F1'],['F2','F2'],['F3','F3'],['F4','F4'],['F5','F5'],['F6','F6'],['F7','F7'],['F8','F8'],['F9','F9'],['F10','F10'],['F11','F11'],['F12','F12'],['⌦','Delete']];
+const LAYOUT = [
+  [['`','Backquote'],['1','Digit1'],['2','Digit2'],['3','Digit3'],['4','Digit4'],['5','Digit5'],['6','Digit6'],['7','Digit7'],['8','Digit8'],['9','Digit9'],['0','Digit0'],['-','Minus'],['=','Equal'],['⌫','Backspace','wide']],
+  [['⇥','Tab','wide'],['Q','KeyQ'],['W','KeyW'],['E','KeyE'],['R','KeyR'],['T','KeyT'],['Y','KeyY'],['U','KeyU'],['I','KeyI'],['O','KeyO'],['P','KeyP'],['[','BracketLeft'],[']','BracketRight'],['\\','Backslash']],
+  [['⇪','CapsLock'],['A','KeyA'],['S','KeyS'],['D','KeyD'],['F','KeyF'],['G','KeyG'],['H','KeyH'],['J','KeyJ'],['K','KeyK'],['L','KeyL'],[';','Semicolon'],["'",'Quote'],['⏎','Enter','wide']],
+  [['⇧','ShiftLeft','mod'],['Z','KeyZ'],['X','KeyX'],['C','KeyC'],['V','KeyV'],['B','KeyB'],['N','KeyN'],['M','KeyM'],[',','Comma'],['.','Period'],['/','Slash'],['⇧','ShiftRight','mod']],
+  [['⌃','ControlLeft','mod'],['⌥','AltLeft','mod'],['⌘','MetaLeft','mod'],['space','Space','space'],['⌘','MetaRight','mod'],['←','ArrowLeft'],['↑','ArrowUp'],['↓','ArrowDown'],['→','ArrowRight']],
+];
+const osk = document.getElementById('osk');
+function makeKey(def, fn) {
+  const [label, code, flag] = def;
+  const el = document.createElement('div');
+  el.className = 'key nofocus' + (fn ? ' fn' : '') + (flag === 'wide' ? ' wide' : '') + (flag === 'space' ? ' space' : '') + (flag === 'mod' ? ' mod' : '');
+  el.textContent = label;
+  el.dataset.code = code;
+  if (flag === 'mod') {
+    el.addEventListener('click', () => {
+      if (armed.has(code)) { armed.delete(code); } else { armed.add(code); }
+      // keep both Shift/Meta buttons of the same code in sync visually
+      osk.querySelectorAll(`.key.mod[data-code="${code}"]`).forEach(k => k.classList.toggle('on', armed.has(code)));
+    });
+  } else {
+    el.addEventListener('click', () => pressKey(code));
+  }
+  return el;
+}
+(function buildOSK() {
+  const fnRow = document.createElement('div'); fnRow.className = 'krow fnrow';
+  FN.forEach(d => fnRow.appendChild(makeKey(d, true)));
+  osk.appendChild(fnRow);
+  LAYOUT.forEach(row => { const r = document.createElement('div'); r.className = 'krow'; row.forEach(d => r.appendChild(makeKey(d))); osk.appendChild(r); });
+})();
+
+/* ---------- type text ---------- */
+const CHARMAP = (() => {
+  const m = {};
+  for (let i = 0; i < 26; i++) { const c = String.fromCharCode(97 + i), K = 'Key' + c.toUpperCase(); m[c] = { code:K }; m[c.toUpperCase()] = { code:K, shift:true }; }
+  '0123456789'.split('').forEach(d => m[d] = { code:'Digit' + d });
+  Object.entries({ '!':'Digit1','@':'Digit2','#':'Digit3','$':'Digit4','%':'Digit5','^':'Digit6','&':'Digit7','*':'Digit8','(':'Digit9',')':'Digit0' }).forEach(([k,c]) => m[k] = { code:c, shift:true });
+  Object.entries({ '-':'Minus','=':'Equal','[':'BracketLeft',']':'BracketRight','\\':'Backslash',';':'Semicolon',"'":'Quote','`':'Backquote',',':'Comma','.':'Period','/':'Slash' }).forEach(([k,c]) => m[k] = { code:c });
+  Object.entries({ '_':'Minus','+':'Equal','{':'BracketLeft','}':'BracketRight','|':'Backslash',':':'Semicolon','"':'Quote','~':'Backquote','<':'Comma','>':'Period','?':'Slash' }).forEach(([k,c]) => m[k] = { code:c, shift:true });
+  m[' '] = { code:'Space' }; m['\n'] = { code:'Enter' }; m['\t'] = { code:'Tab' };
+  return m;
+})();
+async function typeText(str) {
+  for (const ch of str) {
+    const m = CHARMAP[ch]; if (!m) continue;
+    if (m.shift) sendCtl({ t:'kd', code:'ShiftLeft' });
+    sendCtl({ t:'kd', code:m.code }); sendCtl({ t:'ku', code:m.code });
+    if (m.shift) sendCtl({ t:'ku', code:'ShiftLeft' });
+    await sleep(6);
+  }
+}
+document.getElementById('sendText').addEventListener('click', async () => {
+  const box = document.getElementById('typebox');
+  const text = box.value; if (!text || !dcOpen()) return;
+  closeAll(); await typeText(text); box.value = ''; video.focus();
+});
+
+/* ---------- toolbar: popovers, OSK, fullscreen, stats ---------- */
+const popHot = document.getElementById('popHot'), popType = document.getElementById('popType');
+const btnHot = document.getElementById('btnHot'), btnType = document.getElementById('btnType'), btnKbd = document.getElementById('btnKbd');
+function anyPopOpen() { return popHot.classList.contains('show') || popType.classList.contains('show'); }
+function closeAll() {
+  popHot.classList.remove('show'); popType.classList.remove('show');
+  btnHot.classList.remove('on'); btnType.classList.remove('on');
+}
+function togglePop(pop, btn) {
+  const open = pop.classList.contains('show'); closeAll();
+  if (!open) { pop.classList.add('show'); btn.classList.add('on'); }
+}
+btnHot.addEventListener('click', () => togglePop(popHot, btnHot));
+btnType.addEventListener('click', () => { togglePop(popType, btnType); if (popType.classList.contains('show')) document.getElementById('typebox').focus(); });
+btnKbd.addEventListener('click', () => { osk.classList.toggle('show'); btnKbd.classList.toggle('on', osk.classList.contains('show')); });
+
+document.getElementById('btnStats').addEventListener('click', (e) => { statsEl.classList.toggle('hide'); e.currentTarget.classList.toggle('on', !statsEl.classList.contains('hide')); });
+const btnFull = document.getElementById('btnFull');
+btnFull.addEventListener('click', () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen?.(); else document.exitFullscreen?.(); });
+document.addEventListener('fullscreenchange', () => btnFull.classList.toggle('on', !!document.fullscreenElement));
+
+// keep video focused when tapping controls, so the physical keyboard keeps working
+document.addEventListener('mousedown', (e) => { if (e.target.closest('.nofocus')) e.preventDefault(); });
+// click outside a popover closes it
+document.addEventListener('mousedown', (e) => { if (!e.target.closest('.pop') && !e.target.closest('#tools')) closeAll(); });
+
+/* ---------- live stats ---------- */
 let lastBytes = 0, lastTs = 0;
-async function pollStats() {
+function fmtRate(kbps) { return kbps >= 1000 ? (kbps/1000).toFixed(1) + ' Mbps' : kbps + ' kbps'; }
+(async function pollStats() {
   if (pc && pc.connectionState === 'connected') {
     try {
-      const stats = await pc.getStats();
-      let fps = 0, kbps = 0, rtt = 0, w = 0, h = 0;
+      const stats = await pc.getStats(); let fps = 0, kbps = 0, rtt = 0;
       stats.forEach(r => {
         if (r.type === 'inbound-rtp' && r.kind === 'video') {
           fps = Math.round(r.framesPerSecond || 0);
           if (lastTs) kbps = Math.round((r.bytesReceived - lastBytes) * 8 / (r.timestamp - lastTs));
           lastBytes = r.bytesReceived; lastTs = r.timestamp;
         }
-        if (r.type === 'candidate-pair' && r.nominated && r.currentRoundTripTime != null)
-          rtt = Math.round(r.currentRoundTripTime * 1000);
+        if (r.type === 'candidate-pair' && r.nominated && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000);
       });
-      w = video.videoWidth; h = video.videoHeight;
-      statsEl.textContent = `${w}×${h}   ${fps} fps   ${kbps} kbps   ${rtt} ms`;
+      statsEl.textContent = `${video.videoWidth}×${video.videoHeight}   ${fps} fps   ${fmtRate(kbps)}   ${rtt} ms`;
     } catch (e) {}
   }
   setTimeout(pollStats, 1000);
-}
-pollStats();
+})();
 
-async function init() {
-  try {
-    const r = await fetch('/config');
-    const j = await r.json();
-    if (j.iceServers && j.iceServers.length) ICE = j.iceServers;
-  } catch (e) {}
+/* ---------- boot ---------- */
+(async function init() {
+  try { const r = await fetch('/config'); const j = await r.json(); if (j.iceServers && j.iceServers.length) ICE = j.iceServers; } catch (e) {}
   connectSignal();
-}
-init();
+})();
 </script>
 </body>
 </html>
