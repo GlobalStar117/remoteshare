@@ -25,17 +25,32 @@ pip install -r requirements.txt
 ```
 
 ## Run
+
+**Host (the machine being shared) — the easy way.** The relay address is baked
+into `host.py`, and a launcher sets everything up on first run:
 ```bash
-# 1) on the relay box:
-python relay.py --port 8080
+./start-host.command          # double-click it in Finder, or run it in a terminal
+```
+First run creates the venv and installs dependencies; every run after just
+launches. Add flags when run from a terminal, e.g. `./start-host.command --audio`.
+
+**All three pieces, explicitly:**
+```bash
+# 1) on the relay box (with TURN, for hosts behind strict NAT):
+python relay.py --port 8080 \
+    --turn turn:<relay-host>:3478 --turn-user USER --turn-pass PASS
 
 # 2) on the machine being shared (the host):
-python host.py --signal ws://<relay-host>:8080/ws       # add --audio for sound
+python host.py                                          # uses the baked-in relay
+#   python host.py --signal ws://<relay-host>:8080/ws   # or point elsewhere
+#   python host.py --audio                              # add sound
 
 # 3) on the viewer: open a browser at
 http://<relay-host>:8080/
 ```
-`<relay-host>` is wherever `relay.py` runs. Over the internet it must be a
+The baked default is set in `host.py` (`DEFAULT_SIGNAL`); override it per-run with
+`--signal`, or persistently with the `REMOTESHARE_SIGNAL` env var — no code edit
+needed. `<relay-host>` is wherever `relay.py` runs. Over the internet it must be a
 **reachable** address with **port 8080 open** (cloud security group / firewall /
 port-forward). On a LAN, use the relay's LAN IP. Same machine: `127.0.0.1`.
 

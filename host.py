@@ -14,8 +14,21 @@ import argparse
 import asyncio
 import concurrent.futures
 import json
+import os
 import platform
 import queue
+
+# Hide the Python "rocket" icon from the macOS Dock: declare this process a
+# background accessory (no Dock icon, no menu bar) BEFORE pynput/Quartz
+# initialize it as a foreground GUI app. Event injection still works.
+if platform.system() == "Darwin":
+    try:
+        from AppKit import (NSApplication,
+                            NSApplicationActivationPolicyProhibited)
+        NSApplication.sharedApplication().setActivationPolicy_(
+            NSApplicationActivationPolicyProhibited)
+    except Exception:
+        pass
 
 import numpy as np
 import av
@@ -32,6 +45,9 @@ from pynput.keyboard import Controller as Keyboard, Key, KeyCode
 
 IS_MAC = platform.system() == "Darwin"
 DEFAULT_STUN = "stun:stun.l.google.com:19302"
+# Relay the host dials by default, so you can just run `python host.py`.
+# Override per-run with --signal, or persistently with env REMOTESHARE_SIGNAL.
+DEFAULT_SIGNAL = os.environ.get("REMOTESHARE_SIGNAL", "ws://43.224.182.175:8080/ws")
 
 
 # ---- control injection ----------------------------------------------------
@@ -275,8 +291,8 @@ async def run(args):
 
 def parse():
     p = argparse.ArgumentParser(description="RemoteShare WebRTC host")
-    p.add_argument("--signal", default="ws://127.0.0.1:8080/ws",
-                   help="relay ws URL (run relay.py there)")
+    p.add_argument("--signal", default=DEFAULT_SIGNAL,
+                   help="relay ws URL (default: %(default)s)")
     p.add_argument("--monitor", type=int, default=1, help="1=primary; 0=all monitors")
     p.add_argument("--max-width", type=int, default=1600,
                    help="cap capture width (px); software encoder, keep modest. 0=native")

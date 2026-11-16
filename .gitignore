@@ -11,6 +11,10 @@ dist/
 venv/
 env/
 
+# Runtime logs (background host)
+host.log
+host.err
+
 # OS / editor
 .DS_Store
 *.swp
