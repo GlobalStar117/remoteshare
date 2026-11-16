@@ -1,0 +1,11 @@
+# Browser + WebRTC variant (relay.py, webrtc_host.py, viewer.html).
+# Needs Python 3.10+ (PyAV 14+/aiortc dropped 3.9). Use a dedicated venv:
+#   python3.12 -m venv .venv-webrtc
+#   source .venv-webrtc/bin/activate
+#   pip install -r requirements-webrtc.txt
+aiortc>=1.13
+aiohttp>=3.9
+mss>=9.0
+pynput>=1.7
+numpy>=1.24
+sounddevice>=0.4

@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RemoteShare</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0e0f12; color: #e2e3e6;
+               font: 14px -apple-system, Segoe UI, Roboto, sans-serif; overflow: hidden; }
+  #bar { height: 36px; display: flex; align-items: center; gap: 12px;
+         padding: 0 12px; background: #202228; border-bottom: 1px solid #2c2f36; }
+  #dot { width: 11px; height: 11px; border-radius: 50%; background: #d29922; flex: none; }
+  #dot.on { background: #3fb950; }
+  #status { font-weight: 500; }
+  #stats { margin-left: auto; color: #9496a0; font-variant-numeric: tabular-nums; }
+  #stage { position: relative; width: 100%; height: calc(100% - 36px); background: #0e0f12; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block;
+          background: #0e0f12; outline: none; cursor: default; }
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column;
+             align-items: center; justify-content: center; gap: 10px; text-align: center;
+             pointer-events: none; }
+  #overlay.hidden { display: none; }
+  #overlay h1 { font-size: 20px; font-weight: 600; margin: 0; }
+  #overlay p { margin: 0; color: #9496a0; }
+</style>
+</head>
+<body>
+  <div id="bar">
+    <span id="dot"></span>
+    <span id="status">Connecting…</span>
+    <span id="stats"></span>
+  </div>
+  <div id="stage">
+    <video id="video" autoplay playsinline tabindex="0"></video>
+    <div id="overlay"><h1>Connecting…</h1><p>Waiting for the host to come online.</p></div>
+  </div>
+
+<script>
+const video = document.getElementById('video');
+const dot = document.getElementById('dot');
+const statusEl = document.getElementById('status');
+const statsEl = document.getElementById('stats');
+const overlay = document.getElementById('overlay');
+
+let pc = null, dc = null, ws = null;
+
+function setStatus(text, on) { statusEl.textContent = text; dot.classList.toggle('on', !!on); }
+function showOverlay(title, sub) {
+  overlay.classList.remove('hidden');
+  overlay.querySelector('h1').textContent = title;
+  overlay.querySelector('p').textContent = sub || '';
+}
+function hideOverlay() { overlay.classList.add('hidden'); }
+
+// ---- signalling ----
+function connectSignal() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws?role=viewer`);
+  ws.onopen = () => start();
+  ws.onclose = () => { setStatus('Signal lost — reconnecting…', false); setTimeout(connectSignal, 1500); };
+  ws.onmessage = async (ev) => {
+    const data = JSON.parse(ev.data);
+    if (data.type === 'answer') {
+      await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
+    }
+  };
+}
+
+function waitIceComplete(pc) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise(res => {
+    const check = () => { if (pc.iceGatheringState === 'complete') { pc.removeEventListener('icegatheringstatechange', check); res(); } };
+    pc.addEventListener('icegatheringstatechange', check);
+  });
+}
+
+async function start() {
+  if (pc) { try { pc.close(); } catch (e) {} }
+  pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+  dc = pc.createDataChannel('control', { ordered: true });
+
+  pc.ontrack = (ev) => {
+    video.srcObject = ev.streams[0];
+    video.play().catch(() => {
+      document.addEventListener('pointerdown', () => video.play(), { once: true });
+    });
+  };
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState;
+    if (s === 'connected') { setStatus('Connected', true); hideOverlay(); video.focus(); }
+    else if (s === 'connecting') setStatus('Connecting…', false);
+    else if (s === 'failed') { setStatus('Connection failed', false); showOverlay('Connection failed', 'Could not establish a direct link (NAT/firewall). A TURN server may be needed.'); }
+    else if (s === 'disconnected' || s === 'closed') { setStatus('Disconnected', false); showOverlay('Disconnected', 'The host went away. Waiting…'); }
+  };
+
+  setStatus('Negotiating…', false);
+  await pc.setLocalDescription(await pc.createOffer());
+  await waitIceComplete(pc);
+  ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }));
+}
+
+// ---- input -> data channel ----
+function dcOpen() { return dc && dc.readyState === 'open'; }
+function sendCtl(obj) { if (dcOpen()) dc.send(JSON.stringify(obj)); }
+
+// Map a pointer event to normalized [0,1] coords inside the (letterboxed) video.
+function normPos(e) {
+  const r = video.getBoundingClientRect();
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const scale = Math.min(r.width / vw, r.height / vh);
+  const dw = vw * scale, dh = vh * scale;
+  const offx = r.left + (r.width - dw) / 2, offy = r.top + (r.height - dh) / 2;
+  const x = (e.clientX - offx) / dw, y = (e.clientY - offy) / dh;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+  return { x, y };
+}
+
+let pendingMove = null;
+video.addEventListener('mousemove', (e) => { const p = normPos(e); if (p) pendingMove = p; });
+function moveLoop() {
+  if (pendingMove && dcOpen()) { sendCtl({ t: 'mm', x: pendingMove.x, y: pendingMove.y }); pendingMove = null; }
+  requestAnimationFrame(moveLoop);
+}
+requestAnimationFrame(moveLoop);
+
+video.addEventListener('mousedown', (e) => {
+  const p = normPos(e); if (!p) return;
+  e.preventDefault(); sendCtl({ t: 'mm', x: p.x, y: p.y }); pendingMove = null;
+  sendCtl({ t: 'md', b: e.button, x: p.x, y: p.y });
+});
+video.addEventListener('mouseup', (e) => {
+  const p = normPos(e); if (!p) return;
+  e.preventDefault(); sendCtl({ t: 'mu', b: e.button, x: p.x, y: p.y });
+});
+video.addEventListener('contextmenu', (e) => e.preventDefault());
+video.addEventListener('wheel', (e) => {
+  if (!normPos(e)) return;
+  e.preventDefault();
+  sendCtl({ t: 'scroll', dx: Math.sign(e.deltaX), dy: -Math.sign(e.deltaY) });
+}, { passive: false });
+
+// Keyboard: forward everything while the page is focused.
+window.addEventListener('keydown', (e) => { if (dcOpen()) { e.preventDefault(); sendCtl({ t: 'kd', code: e.code }); } });
+window.addEventListener('keyup',   (e) => { if (dcOpen()) { e.preventDefault(); sendCtl({ t: 'ku', code: e.code }); } });
+
+// ---- live stats ----
+let lastBytes = 0, lastTs = 0;
+async function pollStats() {
+  if (pc && pc.connectionState === 'connected') {
+    try {
+      const stats = await pc.getStats();
+      let fps = 0, kbps = 0, rtt = 0, w = 0, h = 0;
+      stats.forEach(r => {
+        if (r.type === 'inbound-rtp' && r.kind === 'video') {
+          fps = Math.round(r.framesPerSecond || 0);
+          if (lastTs) kbps = Math.round((r.bytesReceived - lastBytes) * 8 / (r.timestamp - lastTs));
+          lastBytes = r.bytesReceived; lastTs = r.timestamp;
+        }
+        if (r.type === 'candidate-pair' && r.nominated && r.currentRoundTripTime != null)
+          rtt = Math.round(r.currentRoundTripTime * 1000);
+      });
+      w = video.videoWidth; h = video.videoHeight;
+      statsEl.textContent = `${w}×${h}   ${fps} fps   ${kbps} kbps   ${rtt} ms`;
+    } catch (e) {}
+  }
+  setTimeout(pollStats, 1000);
+}
+pollStats();
+
+connectSignal();
+</script>
+</body>
+</html>
