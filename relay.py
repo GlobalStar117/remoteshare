@@ -75,12 +75,21 @@ def main():
     p.add_argument("--turn", default=None, help="turn:<ip>:3478 (enables relayed media)")
     p.add_argument("--turn-user", default=None)
     p.add_argument("--turn-pass", default=None)
+    p.add_argument("--with-stun", action="store_true",
+                   help="also advertise STUN when TURN is set (default: TURN-only, "
+                        "because an unreachable STUN server stalls ICE gather ~5s)")
     args = p.parse_args()
 
-    servers = [{"urls": args.stun}]
     if args.turn:
-        servers.append({"urls": args.turn, "username": args.turn_user,
-                        "credential": args.turn_pass})
+        # TURN-only by default: TURN already returns the reflexive address, and
+        # adding a STUN server that the host can't reach makes aiortc block ~5s
+        # gathering before it answers. --with-stun to override.
+        servers = [{"urls": args.turn, "username": args.turn_user,
+                    "credential": args.turn_pass}]
+        if args.with_stun:
+            servers.insert(0, {"urls": args.stun})
+    else:
+        servers = [{"urls": args.stun}]
     ICE["iceServers"] = servers
 
     app = web.Application()

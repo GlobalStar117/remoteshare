@@ -230,22 +230,12 @@ async def fetch_ice(session, signal_ws_url):
 
 
 # ---- peer connection per browser ------------------------------------------
-def _has_turn(ice_servers):
-    for s in ice_servers:
-        urls = s.urls if isinstance(s.urls, (list, tuple)) else [s.urls]
-        if any(str(u).startswith("turn:") for u in urls):
-            return True
-    return False
-
-
 def build_pc(ice_servers):
-    # When TURN is available, this host is behind NAT that needs it anyway, so
-    # go relay-only: skip the direct candidate pairs that would just time out,
-    # and connect in ~1s instead of several. Falls back to "all" without TURN.
-    policy = "relay" if _has_turn(ice_servers) else "all"
-    pc = RTCPeerConnection(RTCConfiguration(
-        iceServers=ice_servers, iceTransportPolicy=policy))
-    print("[host] ICE policy:", policy)
+    # NB: aiortc 1.16 supports only iceTransportPolicy="all" ("relay" raises
+    # KeyError). Fast connect instead comes from the relay serving TURN-only:
+    # with no (often unreachable) STUN server to wait on, gathering drops from
+    # ~5s to ~0.4s. TURN already supplies the reflexive address.
+    pc = RTCPeerConnection(RTCConfiguration(ice_servers))
 
     @pc.on("datachannel")
     def on_datachannel(channel):
