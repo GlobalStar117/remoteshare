@@ -230,8 +230,22 @@ async def fetch_ice(session, signal_ws_url):
 
 
 # ---- peer connection per browser ------------------------------------------
+def _has_turn(ice_servers):
+    for s in ice_servers:
+        urls = s.urls if isinstance(s.urls, (list, tuple)) else [s.urls]
+        if any(str(u).startswith("turn:") for u in urls):
+            return True
+    return False
+
+
 def build_pc(ice_servers):
-    pc = RTCPeerConnection(RTCConfiguration(ice_servers))
+    # When TURN is available, this host is behind NAT that needs it anyway, so
+    # go relay-only: skip the direct candidate pairs that would just time out,
+    # and connect in ~1s instead of several. Falls back to "all" without TURN.
+    policy = "relay" if _has_turn(ice_servers) else "all"
+    pc = RTCPeerConnection(RTCConfiguration(
+        iceServers=ice_servers, iceTransportPolicy=policy))
+    print("[host] ICE policy:", policy)
 
     @pc.on("datachannel")
     def on_datachannel(channel):

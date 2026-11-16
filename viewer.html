@@ -77,9 +77,19 @@ function waitIceComplete(pc) {
   });
 }
 
+function hasTurn(servers) {
+  return servers.some(s => {
+    const arr = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return arr.some(u => String(u).startsWith('turn:'));
+  });
+}
+
 async function start() {
   if (pc) { try { pc.close(); } catch (e) {} }
-  pc = new RTCPeerConnection({ iceServers: ICE });
+  // With TURN configured we always relay anyway, so go relay-only: skip the
+  // direct candidate pairs that just time out, and connect in ~1s.
+  const policy = hasTurn(ICE) ? 'relay' : 'all';
+  pc = new RTCPeerConnection({ iceServers: ICE, iceTransportPolicy: policy });
 
   pc.addTransceiver('video', { direction: 'recvonly' });
   pc.addTransceiver('audio', { direction: 'recvonly' });
