@@ -1,21 +1,14 @@
 """RemoteShare VIEWER — the remote-control side.
 
-Works like a real remote tool: a borderless FULLSCREEN view of the remote
-machine that you drive directly. No buttons, no toolbar. Every mouse move,
-click, scroll and keystroke is sent straight to the host.
+A clean, resizable window showing the remote machine. Move/click/type over the
+video area to drive the host. Close the window (or press Esc-free: just click the
+red close button) to quit — the mouse is NOT trapped, so you can freely switch
+to other apps.
 
 Start this FIRST, then start the host pointing at this machine's IP:
-    python controller.py --port 8787          # fullscreen (default)
-    python controller.py --port 8787 --windowed
+    python controller.py --port 8787
 
-Reserved LOCAL keys (NOT sent to the remote — your only way out, since there
-are no buttons):
-    F11  -> toggle fullscreen / windowed
-    F12  -> disconnect and quit
-
-Everything else goes to the remote, including Cmd/Ctrl shortcuts (Cmd+C, etc.).
-macOS reserves a few combos for itself (Cmd+Tab, Spotlight, Mission Control);
-those can't be captured by any app without special system entitlements.
+Top status bar shows: connection state, remote resolution, and live FPS.
 """
 import argparse
 import asyncio
@@ -24,9 +17,7 @@ import concurrent.futures
 import os
 import threading
 
-# SDL hints must be set BEFORE pygame imports/inits.
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
-os.environ.setdefault("SDL_GRAB_KEYBOARD", "1")  # grab as many keys as the OS allows
 
 import numpy as np
 import av
@@ -35,27 +26,38 @@ import pygame
 
 import common
 
-# ---- shared state ---------------------------------------------------------
+BAR_H = 34  # status-bar height in px
+
 S = {
-    "ws": None,            # current host connection
-    "frame": None,         # (bytes, (w, h)) latest decoded RGB frame
-    "remote": (16, 9),     # remote (w, h) for aspect-correct letterboxing
+    "ws": None,
+    "frame": None,            # (bytes, (w, h)) latest decoded RGB frame
+    "remote": (16, 9),        # remote (w, h) for aspect-correct letterboxing
     "hello": None,
     "win": None,
-    "winsize": (0, 0),
-    "view": (0, 0, 1, 1),  # (offx, offy, w, h) where the remote image is drawn
-    "pending_move": None,  # latest mouse pos, coalesced + sent once per frame
-    "fullscreen": True,
+    "winsize": (900, 560),
+    "view": (0, BAR_H, 1, 1),  # (offx, offy, w, h) where the remote image draws
+    "pending_move": None,
     "running": True,
     "decoder": None,
     "out": None,
+    "port": 8787,
+    "fps": 0,
+    "sized": False,           # have we sized the window to the host yet?
+    "max_width": 1600,
 }
 
 _audio_chunks = collections.deque()
 _audio_lock = threading.Lock()
 _leftover = np.zeros(0, np.int16)
 _decode_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-_RESERVED = {"f11", "f12"}  # handled locally, never forwarded
+
+# palette
+C_BG = (14, 15, 18)
+C_BAR = (32, 34, 40)
+C_TXT = (226, 227, 230)
+C_DIM = (148, 150, 156)
+C_OK = (63, 185, 80)
+C_WAIT = (210, 153, 34)
 
 
 # ---- audio ----------------------------------------------------------------
@@ -107,7 +109,6 @@ def decode(payload):
         return None
 
 
-# ---- connection -----------------------------------------------------------
 async def handle_conn(ws, *_):
     if S["ws"] is not None:
         await ws.close()
@@ -115,8 +116,6 @@ async def handle_conn(ws, *_):
     common.enable_nodelay(ws)
     S["ws"] = ws
     dec = av.CodecContext.create("h264", "r")
-    # Low-latency decode: don't buffer frames for frame-threading, and emit
-    # each frame as soon as it's ready (smoother, no multi-frame hitch).
     try:
         dec.thread_type = av.codec.context.ThreadType.NONE
     except Exception:
@@ -136,6 +135,7 @@ async def handle_conn(ws, *_):
             if t == common.HELLO:
                 S["hello"] = common.unpack_json(payload)
                 S["remote"] = (S["hello"]["w"], S["hello"]["h"])
+                S["sized"] = False  # resize window to match host on next frame
                 start_audio()
             elif t == common.VIDEO:
                 res = await loop.run_in_executor(_decode_pool, decode, payload)
@@ -158,31 +158,34 @@ async def handle_conn(ws, *_):
             _audio_chunks.clear()
 
 
-# ---- window ---------------------------------------------------------------
-def apply_mode():
-    if S["fullscreen"]:
-        win = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-    else:
-        win = pygame.display.set_mode((1280, 720), pygame.RESIZABLE)
-    S["win"] = win
-    S["winsize"] = win.get_size()
-    pygame.display.set_caption("RemoteShare")
-    pygame.event.set_grab(True)       # confine + grab input to this window
-    pygame.mouse.set_visible(True)    # keep local cursor; remote cursor isn't captured
+# ---- window / layout ------------------------------------------------------
+def set_window(size):
+    S["win"] = pygame.display.set_mode(size, pygame.RESIZABLE)
+    S["winsize"] = S["win"].get_size()
+
+
+def size_to_host():
+    """Fit the window to the host's aspect, capped to max_width."""
+    rw, rh = S["remote"]
+    vw = min(rw, S["max_width"])
+    vh = round(vw * rh / rw)
+    set_window((vw, vh + BAR_H))
+    S["sized"] = True
 
 
 def compute_view():
     ww, wh = S["winsize"]
+    aw, ah = ww, max(1, wh - BAR_H)          # drawable area below the status bar
     rw, rh = S["remote"]
-    if rw <= 0 or rh <= 0 or ww <= 0 or wh <= 0:
-        S["view"] = (0, 0, ww or 1, wh or 1)
+    if rw <= 0 or rh <= 0:
+        S["view"] = (0, BAR_H, aw, ah)
         return
-    scale = min(ww / rw, wh / rh)          # fit, preserve aspect (letterbox)
+    scale = min(aw / rw, ah / rh)
     dw, dh = rw * scale, rh * scale
-    S["view"] = ((ww - dw) / 2, (wh - dh) / 2, dw, dh)
+    S["view"] = ((aw - dw) / 2, BAR_H + (ah - dh) / 2, dw, dh)
 
 
-# ---- input -> control -----------------------------------------------------
+# ---- input ----------------------------------------------------------------
 def send_control(msg):
     ws = S["ws"]
     if ws is None:
@@ -197,6 +200,11 @@ async def _safe_send(ws, data):
         pass
 
 
+def in_view(pos):
+    offx, offy, dw, dh = S["view"]
+    return offx <= pos[0] <= offx + dw and offy <= pos[1] <= offy + dh
+
+
 def norm(pos):
     offx, offy, dw, dh = S["view"]
     x = min(max((pos[0] - offx) / dw, 0.0), 1.0)
@@ -207,108 +215,122 @@ def norm(pos):
 _BTN = {1: "left", 2: "middle", 3: "right"}
 
 
-def toggle_fullscreen():
-    S["fullscreen"] = not S["fullscreen"]
-    apply_mode()
-
-
 def handle_event(e):
     if e.type == pygame.QUIT:
         S["running"] = False
-    elif e.type == pygame.VIDEORESIZE and not S["fullscreen"]:
-        S["win"] = pygame.display.set_mode((e.w, e.h), pygame.RESIZABLE)
-        S["winsize"] = (e.w, e.h)
-        pygame.event.set_grab(True)
+    elif e.type == pygame.VIDEORESIZE:
+        set_window((max(e.w, 320), max(e.h, 240 + BAR_H)))
     elif e.type == pygame.MOUSEMOTION:
-        # Don't send every motion event (that floods the link and makes the
-        # cursor jerky) — keep only the latest; pump() sends it once per frame.
-        S["pending_move"] = norm(e.pos)
-    elif e.type == pygame.MOUSEBUTTONDOWN and e.button in _BTN:
+        if in_view(e.pos):
+            S["pending_move"] = norm(e.pos)        # coalesced; sent once per frame
+    elif e.type == pygame.MOUSEBUTTONDOWN and e.button in _BTN and in_view(e.pos):
         x, y = norm(e.pos)
-        send_control({"t": "mm", "x": x, "y": y})  # land the press at the exact spot
+        send_control({"t": "mm", "x": x, "y": y})
         S["pending_move"] = None
         send_control({"t": "md", "b": _BTN[e.button], "x": x, "y": y})
-    elif e.type == pygame.MOUSEBUTTONUP and e.button in _BTN:
+    elif e.type == pygame.MOUSEBUTTONUP and e.button in _BTN and in_view(e.pos):
         x, y = norm(e.pos)
         send_control({"t": "mu", "b": _BTN[e.button], "x": x, "y": y})
-    elif e.type == pygame.MOUSEWHEEL:
+    elif e.type == pygame.MOUSEWHEEL and in_view(pygame.mouse.get_pos()):
         send_control({"t": "scroll", "dx": e.x, "dy": e.y})
     elif e.type == pygame.KEYDOWN:
-        name = pygame.key.name(e.key)
-        if name in _RESERVED:
-            return  # local-only
-        send_control({"t": "kd", "key": name})
+        send_control({"t": "kd", "key": pygame.key.name(e.key)})
     elif e.type == pygame.KEYUP:
-        name = pygame.key.name(e.key)
-        if name == "f12":
-            S["running"] = False
-            return
-        if name == "f11":
-            toggle_fullscreen()
-            return
-        send_control({"t": "ku", "key": name})
+        send_control({"t": "ku", "key": pygame.key.name(e.key)})
 
 
-# ---- main loop ------------------------------------------------------------
+# ---- render ---------------------------------------------------------------
+def draw_bar(win, font):
+    ww, _ = S["winsize"]
+    pygame.draw.rect(win, C_BAR, (0, 0, ww, BAR_H))
+    connected = S["ws"] is not None and S["frame"] is not None
+    pygame.draw.circle(win, C_OK if connected else C_WAIT, (16, BAR_H // 2), 6)
+    if S["ws"] is None:
+        status = "Waiting for host on port %d…" % S["port"]
+    elif S["frame"] is None:
+        status = "Connecting…"
+    else:
+        status = "Connected    %d × %d" % S["remote"]
+    win.blit(font.render(status, True, C_TXT), (30, BAR_H // 2 - 9))
+    right = ("%d fps     " % S["fps"] if connected else "") + "close window to quit"
+    rs = font.render(right, True, C_DIM)
+    win.blit(rs, (ww - rs.get_width() - 12, BAR_H // 2 - 9))
+
+
 async def pump():
     clock = pygame.time.Clock()
-    font = pygame.font.SysFont(None, 30)
+    font = pygame.font.SysFont(None, 22)
+    big = pygame.font.SysFont(None, 30)
+    disp_frames = 0
+    t_fps = pygame.time.get_ticks()
     while S["running"]:
+        if S["ws"] is not None and not S["sized"] and S["frame"] is not None:
+            size_to_host()
         compute_view()
         for e in pygame.event.get():
             handle_event(e)
-        # Send the single most-recent mouse position for this frame (smooth,
-        # no message flood).
         pm = S["pending_move"]
         if pm is not None and S["ws"] is not None:
             send_control({"t": "mm", "x": pm[0], "y": pm[1]})
             S["pending_move"] = None
+
         win = S["win"]
-        if win is not None:
-            win.fill((8, 8, 10))
-            frame = S["frame"]
-            if frame is not None:
-                buf, size = frame
-                surf = pygame.image.frombuffer(buf, size, "RGB")
-                offx, offy, dw, dh = S["view"]
-                target = (int(dw), int(dh))
-                if target != size:
-                    surf = pygame.transform.scale(surf, target)
-                win.blit(surf, (int(offx), int(offy)))
-            else:
-                msg = "Waiting for host to connect…   (F12 to quit)" if S["ws"] is None \
-                    else "Connecting…   (F12 to quit)"
-                win.blit(font.render(msg, True, (210, 210, 210)), (28, 28))
-            pygame.display.flip()
+        win.fill(C_BG)
+        frame = S["frame"]
+        if frame is not None:
+            buf, size = frame
+            surf = pygame.image.frombuffer(buf, size, "RGB")
+            offx, offy, dw, dh = S["view"]
+            if (int(dw), int(dh)) != size:
+                surf = pygame.transform.scale(surf, (int(dw), int(dh)))
+            win.blit(surf, (int(offx), int(offy)))
+        else:
+            ww, wh = S["winsize"]
+            line1 = "Waiting for the host to connect" if S["ws"] is None else "Connecting…"
+            line2 = "Run the host with:  --host <this machine's IP>  --port %d" % S["port"]
+            s1 = big.render(line1, True, C_TXT)
+            s2 = font.render(line2, True, C_DIM)
+            win.blit(s1, (ww // 2 - s1.get_width() // 2, wh // 2 - 20))
+            win.blit(s2, (ww // 2 - s2.get_width() // 2, wh // 2 + 14))
+
+        draw_bar(win, font)
+        pygame.display.flip()
+
+        disp_frames += 1
+        now = pygame.time.get_ticks()
+        if now - t_fps >= 1000:
+            S["fps"] = round(disp_frames * 1000 / (now - t_fps))
+            disp_frames = 0
+            t_fps = now
         await asyncio.sleep(0)
         clock.tick(120)
     S["running"] = False
 
 
 async def main(args):
+    S["port"] = args.port
+    S["max_width"] = args.max_width
     pygame.init()
-    S["fullscreen"] = not args.windowed
-    apply_mode()
+    pygame.display.set_caption("RemoteShare")
+    set_window(S["winsize"])
     async with websockets.serve(handle_conn, args.host, args.port,
                                 max_size=None, ping_interval=20, compression=None):
         print("[viewer] listening on %s:%d — start the host now" % (args.host, args.port))
-        print("[viewer] F11 = toggle fullscreen, F12 = quit")
         await pump()
     pygame.quit()
 
 
 def parse():
-    p = argparse.ArgumentParser(description="RemoteShare viewer (fullscreen remote control)")
+    p = argparse.ArgumentParser(description="RemoteShare viewer (windowed remote control)")
     p.add_argument("--host", default="0.0.0.0", help="interface to listen on")
     p.add_argument("--port", type=int, default=8787)
-    p.add_argument("--windowed", action="store_true", help="start windowed instead of fullscreen")
+    p.add_argument("--max-width", type=int, default=1600,
+                   help="initial window width cap in px (you can resize freely)")
     return p.parse_args()
 
 
-ARGS = parse()
-
 if __name__ == "__main__":
     try:
-        asyncio.run(main(ARGS))
+        asyncio.run(main(parse()))
     except KeyboardInterrupt:
         pass
