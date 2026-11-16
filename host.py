@@ -33,20 +33,29 @@ BUTTONS = {"left": Button.left, "right": Button.right, "middle": Button.middle}
 
 # pygame key-name -> pynput key. Anything not here and 1 char long becomes a
 # literal KeyCode, so shortcuts like Cmd+C work (both keys are injected).
-KEYMAP = {
-    "return": Key.enter, "escape": Key.esc, "backspace": Key.backspace,
-    "tab": Key.tab, "space": Key.space, "delete": Key.delete,
-    "up": Key.up, "down": Key.down, "left": Key.left, "right": Key.right,
-    "home": Key.home, "end": Key.end, "page up": Key.page_up,
-    "page down": Key.page_down, "insert": Key.insert, "caps lock": Key.caps_lock,
-    "left shift": Key.shift_l, "right shift": Key.shift_r,
-    "left ctrl": Key.ctrl_l, "right ctrl": Key.ctrl_r,
-    "left alt": Key.alt_l, "right alt": Key.alt_r,
-    "left meta": Key.cmd, "right meta": Key.cmd,
-    "left super": Key.cmd, "right super": Key.cmd,
+# pygame key-name -> pynput Key attribute name. Some (insert, menu, …) don't
+# exist on every OS — pynput's Key enum is platform-dependent — so we resolve
+# them with getattr and silently skip any this platform lacks.
+_KEY_ATTRS = {
+    "return": "enter", "escape": "esc", "backspace": "backspace",
+    "tab": "tab", "space": "space", "delete": "delete",
+    "up": "up", "down": "down", "left": "left", "right": "right",
+    "home": "home", "end": "end", "page up": "page_up", "page down": "page_down",
+    "insert": "insert", "caps lock": "caps_lock", "menu": "menu",
+    "left shift": "shift_l", "right shift": "shift_r",
+    "left ctrl": "ctrl_l", "right ctrl": "ctrl_r",
+    "left alt": "alt_l", "right alt": "alt_r",
+    "left meta": "cmd", "right meta": "cmd",
+    "left super": "cmd", "right super": "cmd",
 }
 for _i in range(1, 13):
-    KEYMAP["f%d" % _i] = getattr(Key, "f%d" % _i)
+    _KEY_ATTRS["f%d" % _i] = "f%d" % _i
+
+KEYMAP = {}
+for _name, _attr in _KEY_ATTRS.items():
+    _k = getattr(Key, _attr, None)
+    if _k is not None:
+        KEYMAP[_name] = _k
 
 
 def to_key(name: str):
@@ -54,7 +63,7 @@ def to_key(name: str):
         return KEYMAP[name]
     if len(name) == 1:
         return KeyCode.from_char(name)
-    return KeyCode.from_char(name[0]) if name else Key.space
+    return None  # unknown multi-char key -> skip rather than type a wrong char
 
 
 def logical_size(mon):
@@ -186,9 +195,13 @@ async def receiver(ws, logical):
             elif t == "scroll":
                 mouse.scroll(m["dx"], m["dy"])
             elif t == "kd":
-                kbd.press(to_key(m["key"]))
+                k = to_key(m["key"])
+                if k is not None:
+                    kbd.press(k)
             elif t == "ku":
-                kbd.release(to_key(m["key"]))
+                k = to_key(m["key"])
+                if k is not None:
+                    kbd.release(k)
         except Exception as e:  # noqa: BLE001
             print("[host] control error:", e)
 
