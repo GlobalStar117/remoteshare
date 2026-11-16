@@ -5,10 +5,14 @@ injects the mouse/keyboard the browser sends on a data channel.
 
 It dials OUT to the relay (relay.py, run on a reachable box) and fetches the
 ICE/TURN config from it, so NAT settings live in one place (the relay):
-    python host.py --signal ws://<relay-host>:8080/ws            # +--audio for sound
+    python host.py --signal ws://<relay-host>:8080/ws     # audio on by default
+
+Audio streams with video by default (from the default input device); pass
+--no-audio to disable. On macOS, hearing the host's *system* sound needs a
+loopback device (e.g. BlackHole) set as the input / output route.
 
 Requires Python 3.10+.  macOS: grant Screen Recording + Accessibility
-(+ Microphone if --audio) to your terminal, then restart it.
+(+ Microphone for audio) to your terminal, then restart it.
 """
 import argparse
 import asyncio
@@ -300,7 +304,9 @@ def parse():
     p.add_argument("--monitor", type=int, default=1, help="1=primary; 0=all monitors")
     p.add_argument("--max-width", type=int, default=1600,
                    help="cap capture width (px); software encoder, keep modest. 0=native")
-    p.add_argument("--audio", action="store_true", help="also stream audio (default input device)")
+    p.add_argument("--audio", action=argparse.BooleanOptionalAction, default=True,
+                   help="stream audio from the default input device (ON by default; "
+                        "--no-audio to disable). Falls back to video-only if capture fails.")
     p.add_argument("--audio-device", default=None, help="input device index/name")
     return p.parse_args()
 
