@@ -44,6 +44,7 @@ S = {
     "win": None,
     "winsize": (0, 0),
     "view": (0, 0, 1, 1),  # (offx, offy, w, h) where the remote image is drawn
+    "pending_move": None,  # latest mouse pos, coalesced + sent once per frame
     "fullscreen": True,
     "running": True,
     "decoder": None,
@@ -113,7 +114,18 @@ async def handle_conn(ws, *_):
         return
     common.enable_nodelay(ws)
     S["ws"] = ws
-    S["decoder"] = av.CodecContext.create("h264", "r")
+    dec = av.CodecContext.create("h264", "r")
+    # Low-latency decode: don't buffer frames for frame-threading, and emit
+    # each frame as soon as it's ready (smoother, no multi-frame hitch).
+    try:
+        dec.thread_type = av.codec.context.ThreadType.NONE
+    except Exception:
+        pass
+    try:
+        dec.flags |= av.codec.context.Flags.low_delay
+    except Exception:
+        pass
+    S["decoder"] = dec
     print("[viewer] host connected")
     loop = asyncio.get_running_loop()
     try:
@@ -208,10 +220,13 @@ def handle_event(e):
         S["winsize"] = (e.w, e.h)
         pygame.event.set_grab(True)
     elif e.type == pygame.MOUSEMOTION:
-        x, y = norm(e.pos)
-        send_control({"t": "mm", "x": x, "y": y})
+        # Don't send every motion event (that floods the link and makes the
+        # cursor jerky) — keep only the latest; pump() sends it once per frame.
+        S["pending_move"] = norm(e.pos)
     elif e.type == pygame.MOUSEBUTTONDOWN and e.button in _BTN:
         x, y = norm(e.pos)
+        send_control({"t": "mm", "x": x, "y": y})  # land the press at the exact spot
+        S["pending_move"] = None
         send_control({"t": "md", "b": _BTN[e.button], "x": x, "y": y})
     elif e.type == pygame.MOUSEBUTTONUP and e.button in _BTN:
         x, y = norm(e.pos)
@@ -242,6 +257,12 @@ async def pump():
         compute_view()
         for e in pygame.event.get():
             handle_event(e)
+        # Send the single most-recent mouse position for this frame (smooth,
+        # no message flood).
+        pm = S["pending_move"]
+        if pm is not None and S["ws"] is not None:
+            send_control({"t": "mm", "x": pm[0], "y": pm[1]})
+            S["pending_move"] = None
         win = S["win"]
         if win is not None:
             win.fill((8, 8, 10))

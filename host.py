@@ -82,9 +82,13 @@ def target_dims(mon, args):
     w, h = mon["width"], mon["height"]
     if args.width:
         tw = args.width
-        th = round(h * tw / w)
+    elif args.scale != 1.0:
+        tw = round(w * args.scale)
+    elif args.max_width and w > args.max_width:
+        tw = args.max_width          # cap huge/Retina screens by default -> big speed win
     else:
-        tw, th = round(w * args.scale), round(h * args.scale)
+        tw = w
+    th = round(h * tw / w)
     return (tw - tw % 2, th - th % 2)  # H.264 needs even dimensions
 
 
@@ -97,13 +101,17 @@ def make_encoder(w, h, fps, bitrate):
             c.width, c.height = w, h
             c.pix_fmt = "yuv420p"
             c.framerate = fps
-            c.gop_size = fps * 2  # keyframe every ~2s -> fast recovery after a drop
+            c.gop_size = fps      # keyframe every ~1s -> viewer paints quickly on connect
+            try:
+                c.max_b_frames = 0    # B-frames reorder output = latency; kill them
+            except Exception:
+                pass
             if name == "libx264":
                 c.options = {"preset": "ultrafast", "tune": "zerolatency",
                              "crf": "23", "x264-params": "repeat-headers=1"}
-            else:  # hardware encoder
+            else:  # hardware encoder (VideoToolbox) — realtime, no frame reordering
                 c.bit_rate = bitrate
-                c.options = {"realtime": "1", "allow_sw": "1"}
+                c.options = {"realtime": "1", "allow_sw": "1", "prio_speed": "1"}
             return c, name
         except Exception as e:  # noqa: BLE001
             last = e
@@ -118,31 +126,37 @@ def capture_loop(loop, send_q, stop, mon_idx, tw, th, fps, bitrate, drop_level):
         print("[host] encoder: %s  %dx%d @ %dfps" % (name, tw, th, fps))
         interval = 1.0 / fps
         pts = 0
-        native = (mon["width"], mon["height"])
+        sent = dropped = 0
+        t_stat = time.time()
         while not stop.is_set():
             t0 = time.time()
             # Backpressure: if the send queue is backing up, skip this grab
-            # entirely (drop BEFORE encoding) so the H.264 stream stays intact.
+            # entirely (drop BEFORE encoding) so the H.264 stream stays intact
+            # and latency never accumulates.
             if send_q.qsize() > drop_level:
+                dropped += 1
                 time.sleep(interval)
                 continue
             shot = sct.grab(mon)
-            img = np.ascontiguousarray(
-                np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4)[:, :, :3]
-            )
-            frame = av.VideoFrame.from_ndarray(img, format="bgr24")
-            if (tw, th) != native:
-                frame = frame.reformat(width=tw, height=th, format="yuv420p")
-            else:
-                frame = frame.reformat(format="yuv420p")
+            # Feed BGRA straight from mss; one swscale pass does convert+scale.
+            img = np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4)
+            frame = av.VideoFrame.from_ndarray(img, format="bgra")
+            frame = frame.reformat(width=tw, height=th, format="yuv420p")
             frame.pts = pts
             pts += 1
             try:
                 for pkt in enc.encode(frame):
                     data = common.pack(common.VIDEO, bytes(pkt))
                     loop.call_soon_threadsafe(queue_put, send_q, data)
+                sent += 1
             except Exception as e:  # noqa: BLE001
                 print("[host] encode error:", e)
+            now = time.time()
+            if now - t_stat >= 3.0:
+                print("[host] %.1f fps  (dropped %d, queue %d)"
+                      % (sent / (now - t_stat), dropped, send_q.qsize()))
+                sent = dropped = 0
+                t_stat = now
             dt = time.time() - t0
             if dt < interval:
                 time.sleep(interval - dt)
@@ -226,10 +240,12 @@ async def session(args):
         send_q = asyncio.Queue(maxsize=args.fps * 4)
         stop = threading.Event()
 
+        # Keep at most a few frames queued (~0.1s) so latency stays tight.
+        drop_level = max(2, args.fps // 10)
         cap = threading.Thread(
             target=capture_loop,
             args=(loop, send_q, stop, args.monitor, tw, th, args.fps,
-                  args.bitrate, args.fps * 2),
+                  args.bitrate, drop_level),
             daemon=True,
         )
         cap.start()
@@ -273,21 +289,44 @@ async def main(args):
             break
 
 
+# Quality presets: (max_width px [0=native], bitrate bits/s, fps).
+# Higher resolution AND higher bitrate both matter for sharp text.
+QUALITY = {
+    "fast":     (1280,  4_000_000, 30),   # lowest latency / bandwidth
+    "balanced": (1920,  9_000_000, 30),   # sharp, reasonable bandwidth
+    "sharp":    (0,    18_000_000, 30),   # native resolution, crisp text
+}
+
+
 def parse():
     p = argparse.ArgumentParser(description="RemoteShare host (shares screen+audio, accepts control)")
     p.add_argument("--host", default="127.0.0.1", help="controller IP to connect to")
     p.add_argument("--port", type=int, default=8787)
-    p.add_argument("--fps", type=int, default=30)
-    p.add_argument("--scale", type=float, default=1.0, help="downscale factor, e.g. 0.5")
-    p.add_argument("--width", type=int, default=0, help="target width in px (overrides --scale)")
-    p.add_argument("--bitrate", type=int, default=8_000_000, help="bits/sec (hardware encoder)")
+    p.add_argument("--quality", choices=list(QUALITY), default="balanced",
+                   help="fast | balanced | sharp (sets resolution + bitrate)")
+    p.add_argument("--fps", type=int, default=None)
+    p.add_argument("--max-width", type=int, default=None,
+                   help="cap width (px); 0 = native. Overrides the preset.")
+    p.add_argument("--scale", type=float, default=1.0, help="downscale factor, e.g. 0.5 (overrides --max-width)")
+    p.add_argument("--width", type=int, default=0, help="exact target width in px (overrides --scale)")
+    p.add_argument("--bitrate", type=int, default=None,
+                   help="bits/sec; keep below your upload speed or frames pile up. Overrides the preset.")
     p.add_argument("--monitor", type=int, default=1, help="1=primary; 0=all monitors")
     p.add_argument("--no-audio", action="store_true")
     p.add_argument("--rate", type=int, default=48000)
     p.add_argument("--channels", type=int, default=2)
     p.add_argument("--audio-device", default=None, help="input device index/name (see --list-audio)")
     p.add_argument("--list-audio", action="store_true")
-    return p.parse_args()
+    args = p.parse_args()
+    # Fill resolution/bitrate/fps from the preset wherever not set explicitly.
+    pw, pb, pf = QUALITY[args.quality]
+    if args.max_width is None:
+        args.max_width = pw
+    if args.bitrate is None:
+        args.bitrate = pb
+    if args.fps is None:
+        args.fps = pf
+    return args
 
 
 if __name__ == "__main__":
