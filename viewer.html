@@ -45,6 +45,7 @@ const statsEl = document.getElementById('stats');
 const overlay = document.getElementById('overlay');
 
 let pc = null, dc = null, ws = null;
+let ICE = [{ urls: 'stun:stun.l.google.com:19302' }];   // overwritten from /config
 
 function setStatus(text, on) { statusEl.textContent = text; dot.classList.toggle('on', !!on); }
 function showOverlay(title, sub) {
@@ -78,7 +79,7 @@ function waitIceComplete(pc) {
 
 async function start() {
   if (pc) { try { pc.close(); } catch (e) {} }
-  pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  pc = new RTCPeerConnection({ iceServers: ICE });
 
   pc.addTransceiver('video', { direction: 'recvonly' });
   pc.addTransceiver('audio', { direction: 'recvonly' });
@@ -173,7 +174,15 @@ async function pollStats() {
 }
 pollStats();
 
-connectSignal();
+async function init() {
+  try {
+    const r = await fetch('/config');
+    const j = await r.json();
+    if (j.iceServers && j.iceServers.length) ICE = j.iceServers;
+  } catch (e) {}
+  connectSignal();
+}
+init();
 </script>
 </body>
 </html>

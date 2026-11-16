@@ -1,73 +1,86 @@
-"""RemoteShare HOST (the "client" in your terms).
+"""RemoteShare HOST — the machine being shared.
 
-Captures this machine's screen + audio, streams them to the controller,
-and injects the mouse/keyboard events the controller sends back.
+Streams this machine's screen (+ optional audio) to a browser over WebRTC and
+injects the mouse/keyboard the browser sends on a data channel.
 
-It DIALS OUT to the controller, so it works from behind NAT:
-    python host.py --host <controller-ip> --port 8787
+It dials OUT to the relay (relay.py, run on a reachable box) and fetches the
+ICE/TURN config from it, so NAT settings live in one place (the relay):
+    python host.py --signal ws://<relay-host>:8080/ws            # +--audio for sound
 
-macOS permissions (System Settings -> Privacy & Security):
-  * Screen Recording  -> needed to capture the screen
-  * Accessibility     -> needed to inject mouse/keyboard
-Grant them to your terminal app, then restart it.
+Requires Python 3.10+.  macOS: grant Screen Recording + Accessibility
+(+ Microphone if --audio) to your terminal, then restart it.
 """
 import argparse
 import asyncio
+import concurrent.futures
+import json
 import platform
-import threading
-import time
+import queue
 
 import numpy as np
 import av
 import mss
-import websockets
+import aiohttp
+
+from aiortc import (RTCPeerConnection, RTCSessionDescription, RTCConfiguration,
+                    RTCIceServer, VideoStreamTrack)
+from aiortc.mediastreams import AudioStreamTrack
+from av import VideoFrame, AudioFrame
 
 from pynput.mouse import Controller as Mouse, Button
 from pynput.keyboard import Controller as Keyboard, Key, KeyCode
 
-import common
-
 IS_MAC = platform.system() == "Darwin"
+DEFAULT_STUN = "stun:stun.l.google.com:19302"
 
-BUTTONS = {"left": Button.left, "right": Button.right, "middle": Button.middle}
 
-# pygame key-name -> pynput key. Anything not here and 1 char long becomes a
-# literal KeyCode, so shortcuts like Cmd+C work (both keys are injected).
-# pygame key-name -> pynput Key attribute name. Some (insert, menu, …) don't
-# exist on every OS — pynput's Key enum is platform-dependent — so we resolve
-# them with getattr and silently skip any this platform lacks.
-_KEY_ATTRS = {
-    "return": "enter", "escape": "esc", "backspace": "backspace",
-    "tab": "tab", "space": "space", "delete": "delete",
-    "up": "up", "down": "down", "left": "left", "right": "right",
-    "home": "home", "end": "end", "page up": "page_up", "page down": "page_down",
-    "insert": "insert", "caps lock": "caps_lock", "menu": "menu",
-    "left shift": "shift_l", "right shift": "shift_r",
-    "left ctrl": "ctrl_l", "right ctrl": "ctrl_r",
-    "left alt": "alt_l", "right alt": "alt_r",
-    "left meta": "cmd", "right meta": "cmd",
-    "left super": "cmd", "right super": "cmd",
+# ---- control injection ----------------------------------------------------
+_mouse = Mouse()
+_kbd = Keyboard()
+_BTN = {0: Button.left, 1: Button.middle, 2: Button.right}
+
+# JS KeyboardEvent.code -> pynput key (layout-independent physical keys).
+_JS_SPECIAL = {
+    "Enter": "enter", "Backspace": "backspace", "Tab": "tab", "Space": "space",
+    "Escape": "esc", "Delete": "delete", "CapsLock": "caps_lock",
+    "ArrowUp": "up", "ArrowDown": "down", "ArrowLeft": "left", "ArrowRight": "right",
+    "Home": "home", "End": "end", "PageUp": "page_up", "PageDown": "page_down",
+    "ShiftLeft": "shift_l", "ShiftRight": "shift_r",
+    "ControlLeft": "ctrl_l", "ControlRight": "ctrl_r",
+    "AltLeft": "alt_l", "AltRight": "alt_r",
+    "MetaLeft": "cmd", "MetaRight": "cmd",
 }
-for _i in range(1, 13):
-    _KEY_ATTRS["f%d" % _i] = "f%d" % _i
-
-KEYMAP = {}
-for _name, _attr in _KEY_ATTRS.items():
+_JS_KEY = {}
+for _code, _attr in _JS_SPECIAL.items():
     _k = getattr(Key, _attr, None)
     if _k is not None:
-        KEYMAP[_name] = _k
+        _JS_KEY[_code] = _k
+for _i in range(1, 13):
+    _k = getattr(Key, "f%d" % _i, None)
+    if _k is not None:
+        _JS_KEY["F%d" % _i] = _k
+_JS_PUNCT = {
+    "Minus": "-", "Equal": "=", "BracketLeft": "[", "BracketRight": "]",
+    "Backslash": "\\", "Semicolon": ";", "Quote": "'", "Backquote": "`",
+    "Comma": ",", "Period": ".", "Slash": "/",
+}
 
 
-def to_key(name: str):
-    if name in KEYMAP:
-        return KEYMAP[name]
-    if len(name) == 1:
-        return KeyCode.from_char(name)
-    return None  # unknown multi-char key -> skip rather than type a wrong char
+def js_to_key(code):
+    if code in _JS_KEY:
+        return _JS_KEY[code]
+    if code.startswith("Key") and len(code) == 4:
+        return KeyCode.from_char(code[3].lower())
+    if code.startswith("Digit") and len(code) == 6:
+        return KeyCode.from_char(code[5])
+    if code.startswith("Numpad") and code[6:].isdigit():
+        return KeyCode.from_char(code[6])
+    if code in _JS_PUNCT:
+        return KeyCode.from_char(_JS_PUNCT[code])
+    return None
 
 
-def logical_size(mon):
-    """Screen size in *points* (what pynput moves the cursor in)."""
+def logical_size(monitor):
     if IS_MAC:
         try:
             import Quartz
@@ -75,262 +88,205 @@ def logical_size(mon):
             return int(Quartz.CGDisplayPixelsWide(d)), int(Quartz.CGDisplayPixelsHigh(d))
         except Exception:
             pass
-    return mon["width"], mon["height"]
+    return monitor["width"], monitor["height"]
 
 
-def target_dims(mon, args):
-    w, h = mon["width"], mon["height"]
-    if args.width:
-        tw = args.width
-    elif args.scale != 1.0:
-        tw = round(w * args.scale)
-    elif args.max_width and w > args.max_width:
-        tw = args.max_width          # cap huge/Retina screens by default -> big speed win
-    else:
-        tw = w
-    th = round(h * tw / w)
-    return (tw - tw % 2, th - th % 2)  # H.264 needs even dimensions
+LOGICAL = (1920, 1080)  # set at startup from the real screen
 
 
-def make_encoder(w, h, fps, bitrate):
-    names = ["h264_videotoolbox", "libx264"] if IS_MAC else ["libx264", "h264_videotoolbox"]
-    last = None
-    for name in names:
-        try:
-            c = av.CodecContext.create(name, "w")
-            c.width, c.height = w, h
-            c.pix_fmt = "yuv420p"
-            c.framerate = fps
-            c.gop_size = fps      # keyframe every ~1s -> viewer paints quickly on connect
-            try:
-                c.max_b_frames = 0    # B-frames reorder output = latency; kill them
-            except Exception:
-                pass
-            if name == "libx264":
-                c.options = {"preset": "ultrafast", "tune": "zerolatency",
-                             "crf": "23", "x264-params": "repeat-headers=1"}
-            else:  # hardware encoder (VideoToolbox) — realtime, no frame reordering
-                c.bit_rate = bitrate
-                c.options = {"realtime": "1", "allow_sw": "1", "prio_speed": "1"}
-            return c, name
-        except Exception as e:  # noqa: BLE001
-            last = e
-    raise RuntimeError("no usable H.264 encoder: %s" % last)
-
-
-def capture_loop(loop, send_q, stop, mon_idx, tw, th, fps, bitrate, drop_level):
-    """Runs in its own thread: grab -> encode -> hand packets to the async sender."""
-    with mss.mss() as sct:
-        mon = sct.monitors[mon_idx]
-        enc, name = make_encoder(tw, th, fps, bitrate)
-        print("[host] encoder: %s  %dx%d @ %dfps" % (name, tw, th, fps))
-        interval = 1.0 / fps
-        pts = 0
-        sent = dropped = 0
-        t_stat = time.time()
-        while not stop.is_set():
-            t0 = time.time()
-            # Backpressure: if the send queue is backing up, skip this grab
-            # entirely (drop BEFORE encoding) so the H.264 stream stays intact
-            # and latency never accumulates.
-            if send_q.qsize() > drop_level:
-                dropped += 1
-                time.sleep(interval)
-                continue
-            shot = sct.grab(mon)
-            # Feed BGRA straight from mss; one swscale pass does convert+scale.
-            img = np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4)
-            frame = av.VideoFrame.from_ndarray(img, format="bgra")
-            frame = frame.reformat(width=tw, height=th, format="yuv420p")
-            frame.pts = pts
-            pts += 1
-            try:
-                for pkt in enc.encode(frame):
-                    data = common.pack(common.VIDEO, bytes(pkt))
-                    loop.call_soon_threadsafe(queue_put, send_q, data)
-                sent += 1
-            except Exception as e:  # noqa: BLE001
-                print("[host] encode error:", e)
-            now = time.time()
-            if now - t_stat >= 3.0:
-                print("[host] %.1f fps  (dropped %d, queue %d)"
-                      % (sent / (now - t_stat), dropped, send_q.qsize()))
-                sent = dropped = 0
-                t_stat = now
-            dt = time.time() - t0
-            if dt < interval:
-                time.sleep(interval - dt)
-
-
-def queue_put(q, item):
-    """Called on the loop thread. Drop the oldest if full (keeps latency bounded)."""
+def handle_control(m):
     try:
-        q.put_nowait(item)
-    except asyncio.QueueFull:
+        t = m.get("t")
+        if t in ("mm", "md", "mu"):
+            x, y = m["x"] * LOGICAL[0], m["y"] * LOGICAL[1]
+            _mouse.position = (x, y)
+            if t == "md":
+                _mouse.press(_BTN.get(m.get("b", 0), Button.left))
+            elif t == "mu":
+                _mouse.release(_BTN.get(m.get("b", 0), Button.left))
+        elif t == "scroll":
+            _mouse.scroll(m.get("dx", 0), m.get("dy", 0))
+        elif t in ("kd", "ku"):
+            k = js_to_key(m.get("code", ""))
+            if k is not None:
+                (_kbd.press if t == "kd" else _kbd.release)(k)
+    except Exception as e:  # noqa: BLE001
+        print("[host] control error:", e)
+
+
+# ---- media tracks ---------------------------------------------------------
+class ScreenTrack(VideoStreamTrack):
+    """Grabs the screen on a dedicated thread; aiortc paces recv() to ~30fps."""
+
+    def __init__(self, monitor, max_width):
+        super().__init__()
+        self._monitor = monitor
+        self._max_width = max_width
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self._sct = None
+        self._mon = None
+        self._tw = self._th = None
+
+    def _grab(self):
+        if self._sct is None:
+            self._sct = mss.mss()
+            self._mon = self._sct.monitors[self._monitor]
+            w, h = self._mon["width"], self._mon["height"]
+            tw = self._max_width if (self._max_width and w > self._max_width) else w
+            self._tw = tw - tw % 2
+            self._th = (round(h * self._tw / w)) // 2 * 2
+        shot = self._sct.grab(self._mon)
+        img = np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4)
+        vf = VideoFrame.from_ndarray(img, format="bgra")
+        if (self._tw, self._th) != (shot.width, shot.height):
+            vf = vf.reformat(width=self._tw, height=self._th, format="yuv420p")
+        else:
+            vf = vf.reformat(format="yuv420p")
+        return vf
+
+    async def recv(self):
+        pts, time_base = await self.next_timestamp()
+        loop = asyncio.get_event_loop()
+        frame = await loop.run_in_executor(self._pool, self._grab)
+        frame.pts = pts
+        frame.time_base = time_base
+        return frame
+
+
+class MicTrack(AudioStreamTrack):
+    """Captures 48kHz stereo s16 audio; emits 20ms (960-sample) frames."""
+
+    def __init__(self, device=None):
+        super().__init__()
+        import sounddevice as sd
+        self._q = queue.Queue(maxsize=50)
+        self._buf = np.zeros((0, 2), np.int16)
+        self._stream = sd.InputStream(
+            samplerate=48000, channels=2, dtype="int16", blocksize=960,
+            device=device, callback=self._cb,
+        )
+        self._stream.start()
+
+    def _cb(self, indata, frames, time_info, status):
         try:
-            q.get_nowait()
-            q.put_nowait(item)
-        except Exception:
+            self._q.put_nowait(indata.copy())
+        except queue.Full:
             pass
 
-
-def make_audio_cb(loop, send_q):
-    def cb(indata, frames, time_info, status):  # runs on PortAudio's thread
-        data = common.pack(common.AUDIO, bytes(indata))
-        loop.call_soon_threadsafe(queue_put, send_q, data)
-    return cb
-
-
-async def sender(ws, send_q):
-    while True:
-        item = await send_q.get()
-        await ws.send(item)
-
-
-async def receiver(ws, logical):
-    mouse, kbd = Mouse(), Keyboard()
-    lw, lh = logical
-    async for msg in ws:
-        if not msg or msg[0] != common.CONTROL:
-            continue
-        try:
-            m = common.unpack_json(msg[1:])
-            t = m["t"]
-            if "x" in m:
-                x, y = m["x"] * lw, m["y"] * lh
-            if t == "mm":
-                mouse.position = (x, y)
-            elif t == "md":
-                mouse.position = (x, y)
-                mouse.press(BUTTONS[m["b"]])
-            elif t == "mu":
-                mouse.position = (x, y)
-                mouse.release(BUTTONS[m["b"]])
-            elif t == "scroll":
-                mouse.scroll(m["dx"], m["dy"])
-            elif t == "kd":
-                k = to_key(m["key"])
-                if k is not None:
-                    kbd.press(k)
-            elif t == "ku":
-                k = to_key(m["key"])
-                if k is not None:
-                    kbd.release(k)
-        except Exception as e:  # noqa: BLE001
-            print("[host] control error:", e)
+    async def recv(self):
+        pts, time_base = await self.next_timestamp()
+        while self._buf.shape[0] < 960:
+            try:
+                self._buf = np.concatenate([self._buf, self._q.get_nowait()])
+            except queue.Empty:
+                self._buf = np.concatenate([self._buf, np.zeros((960, 2), np.int16)])
+        out = self._buf[:960]
+        self._buf = self._buf[960:]
+        frame = AudioFrame.from_ndarray(out.reshape(1, -1), format="s16", layout="stereo")
+        frame.sample_rate = 48000
+        frame.pts = pts
+        frame.time_base = time_base
+        return frame
 
 
-async def session(args):
-    uri = "ws://%s:%d" % (args.host, args.port)
+# ---- ICE config (fetched from the relay) ----------------------------------
+def config_url(signal_ws_url):
+    u = signal_ws_url.replace("wss://", "https://").replace("ws://", "http://")
+    if u.endswith("/ws"):
+        u = u[:-3]
+    return u.rstrip("/") + "/config"
+
+
+async def fetch_ice(session, signal_ws_url):
+    try:
+        async with session.get(config_url(signal_ws_url), timeout=5) as r:
+            data = await r.json()
+        servers = []
+        for s in data.get("iceServers", []):
+            servers.append(RTCIceServer(
+                urls=s["urls"], username=s.get("username"), credential=s.get("credential")))
+        if servers:
+            print("[host] ICE servers from relay:", [s.urls for s in servers])
+            return servers
+    except Exception as e:  # noqa: BLE001
+        print("[host] couldn't fetch ICE config (%s); using STUN only" % e.__class__.__name__)
+    return [RTCIceServer(urls=[DEFAULT_STUN])]
+
+
+# ---- peer connection per browser ------------------------------------------
+def build_pc(ice_servers):
+    pc = RTCPeerConnection(RTCConfiguration(ice_servers))
+
+    @pc.on("datachannel")
+    def on_datachannel(channel):
+        @channel.on("message")
+        def on_message(message):
+            try:
+                handle_control(json.loads(message))
+            except Exception as e:  # noqa: BLE001
+                print("[host] bad control msg:", e)
+
+    @pc.on("connectionstatechange")
+    async def on_state():
+        print("[host] connection:", pc.connectionState)
+
+    return pc
+
+
+async def run(args):
+    global LOGICAL
     with mss.mss() as sct:
-        mon = sct.monitors[args.monitor]
-    tw, th = target_dims(mon, args)
-    logical = logical_size(mon)
+        LOGICAL = logical_size(sct.monitors[args.monitor])
+    print("[host] logical screen:", LOGICAL)
 
-    async with websockets.connect(uri, max_size=None, ping_interval=20,
-                                  compression=None) as ws:
-        common.enable_nodelay(ws)
-        print("[host] connected to %s" % uri)
-        await ws.send(common.pack_json(common.HELLO, {
-            "w": tw, "h": th, "logical": logical,
-            "audio": not args.no_audio, "rate": args.rate, "channels": args.channels,
-        }))
-
-        loop = asyncio.get_running_loop()
-        send_q = asyncio.Queue(maxsize=args.fps * 4)
-        stop = threading.Event()
-
-        # Keep at most a few frames queued (~0.1s) so latency stays tight.
-        drop_level = max(2, args.fps // 10)
-        cap = threading.Thread(
-            target=capture_loop,
-            args=(loop, send_q, stop, args.monitor, tw, th, args.fps,
-                  args.bitrate, drop_level),
-            daemon=True,
-        )
-        cap.start()
-
-        astream = None
-        if not args.no_audio:
-            import sounddevice as sd
-            astream = sd.InputStream(
-                samplerate=args.rate, channels=args.channels, dtype="int16",
-                blocksize=args.rate // 50, device=args.audio_device,
-                callback=make_audio_cb(loop, send_q),
-            )
-            astream.start()
-            print("[host] audio streaming (int16 %dHz x%d)" % (args.rate, args.channels))
-
-        tx = asyncio.create_task(sender(ws, send_q))
-        rx = asyncio.create_task(receiver(ws, logical))
-        try:
-            await asyncio.wait({tx, rx}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            stop.set()
-            for t in (tx, rx):
-                t.cancel()
-            if astream:
-                astream.stop()
-                astream.close()
-
-
-async def main(args):
-    if args.list_audio:
-        import sounddevice as sd
-        print(sd.query_devices())
-        return
-    while True:
-        try:
-            await session(args)
-        except (ConnectionRefusedError, OSError, websockets.ConnectionClosed) as e:
-            print("[host] not connected (%s) — retrying in 2s" % e.__class__.__name__)
-            await asyncio.sleep(2)
-        except KeyboardInterrupt:
-            break
-
-
-# Quality presets: (max_width px [0=native], bitrate bits/s, fps).
-# Higher resolution AND higher bitrate both matter for sharp text.
-QUALITY = {
-    "fast":     (1280,  4_000_000, 30),   # lowest latency / bandwidth
-    "balanced": (1920,  9_000_000, 30),   # sharp, reasonable bandwidth
-    "sharp":    (0,    18_000_000, 30),   # native resolution, crisp text
-}
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                ice = await fetch_ice(session, args.signal)
+                async with session.ws_connect(args.signal + "?role=host") as ws:
+                    print("[host] connected to relay:", args.signal)
+                    pc = None
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        data = json.loads(msg.data)
+                        if data.get("type") == "offer":
+                            if pc is not None:
+                                await pc.close()
+                            pc = build_pc(ice)
+                            await pc.setRemoteDescription(
+                                RTCSessionDescription(data["sdp"], "offer"))
+                            pc.addTrack(ScreenTrack(args.monitor, args.max_width))
+                            if args.audio:
+                                try:
+                                    pc.addTrack(MicTrack(args.audio_device))
+                                    print("[host] audio track added")
+                                except Exception as e:  # noqa: BLE001
+                                    print("[host] mic unavailable, no audio:", e)
+                            answer = await pc.createAnswer()
+                            await pc.setLocalDescription(answer)  # waits for ICE gather
+                            await ws.send_json({"type": "answer",
+                                                "sdp": pc.localDescription.sdp})
+                            print("[host] sent answer; streaming")
+            except (aiohttp.ClientError, OSError) as e:
+                print("[host] relay connection failed (%s) — retry in 2s" % e.__class__.__name__)
+                await asyncio.sleep(2)
 
 
 def parse():
-    p = argparse.ArgumentParser(description="RemoteShare host (shares screen+audio, accepts control)")
-    p.add_argument("--host", default="127.0.0.1", help="controller IP to connect to")
-    p.add_argument("--port", type=int, default=8787)
-    p.add_argument("--quality", choices=list(QUALITY), default="balanced",
-                   help="fast | balanced | sharp (sets resolution + bitrate)")
-    p.add_argument("--fps", type=int, default=None)
-    p.add_argument("--max-width", type=int, default=None,
-                   help="cap width (px); 0 = native. Overrides the preset.")
-    p.add_argument("--scale", type=float, default=1.0, help="downscale factor, e.g. 0.5 (overrides --max-width)")
-    p.add_argument("--width", type=int, default=0, help="exact target width in px (overrides --scale)")
-    p.add_argument("--bitrate", type=int, default=None,
-                   help="bits/sec; keep below your upload speed or frames pile up. Overrides the preset.")
+    p = argparse.ArgumentParser(description="RemoteShare WebRTC host")
+    p.add_argument("--signal", default="ws://127.0.0.1:8080/ws",
+                   help="relay ws URL (run relay.py there)")
     p.add_argument("--monitor", type=int, default=1, help="1=primary; 0=all monitors")
-    p.add_argument("--no-audio", action="store_true")
-    p.add_argument("--rate", type=int, default=48000)
-    p.add_argument("--channels", type=int, default=2)
-    p.add_argument("--audio-device", default=None, help="input device index/name (see --list-audio)")
-    p.add_argument("--list-audio", action="store_true")
-    args = p.parse_args()
-    # Fill resolution/bitrate/fps from the preset wherever not set explicitly.
-    pw, pb, pf = QUALITY[args.quality]
-    if args.max_width is None:
-        args.max_width = pw
-    if args.bitrate is None:
-        args.bitrate = pb
-    if args.fps is None:
-        args.fps = pf
-    return args
+    p.add_argument("--max-width", type=int, default=1600,
+                   help="cap capture width (px); software encoder, keep modest. 0=native")
+    p.add_argument("--audio", action="store_true", help="also stream audio (default input device)")
+    p.add_argument("--audio-device", default=None, help="input device index/name")
+    return p.parse_args()
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main(parse()))
+        asyncio.run(run(parse()))
     except KeyboardInterrupt:
         pass
