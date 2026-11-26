@@ -151,6 +151,15 @@
            background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; z-index: 9;
            box-shadow: 0 10px 30px rgba(0,0,0,.45); white-space: nowrap; }
   #toast .send { padding: 6px 12px; }
+  #imgclip { position: absolute; right: 14px; bottom: 14px; z-index: 9; display: flex; gap: 12px; align-items: center;
+             background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 10px;
+             box-shadow: 0 10px 30px rgba(0,0,0,.45); max-width: min(430px, calc(100% - 28px)); }
+  #imgclip.hide { display: none; }
+  #imgclip img { max-width: 170px; max-height: 120px; border-radius: 6px; background: repeating-conic-gradient(#2a2d35 0 25%, #1d2026 0 50%) 0 0 / 14px 14px;
+                 user-select: auto; -webkit-user-select: auto; cursor: context-menu; }
+  .imgclip-side { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .imgclip-side .row { margin-top: 4px; }
+  .imgclip-side .send { margin-left: 0; padding: 6px 12px; }
   #srcList { max-height: min(52vh, 420px); overflow-y: auto; margin-top: 4px; }
   .srchead { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 10px 4px 4px; }
   .srcrow { display: flex; gap: 9px; align-items: flex-start; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
@@ -235,6 +244,18 @@
     <div id="rc"></div>
     <div id="banner" class="hide"></div>
     <div id="toast" class="hide"></div>
+    <div id="imgclip" class="hide">
+      <img id="imgclipImg" alt="Image copied on the host">
+      <div class="imgclip-side">
+        <b>Image copied on the host</b>
+        <span class="hint" id="imgclipHint"></span>
+        <div class="row">
+          <button class="send nofocus" id="imgclipCopy">Copy</button>
+          <button class="linkbtn nofocus" id="imgclipSave" style="width:auto;margin:0">Save</button>
+          <button class="linkish nofocus" id="imgclipClose">Close</button>
+        </div>
+      </div>
+    </div>
     <div id="overlay" class="layer"><div id="spin"></div><h1>Connecting…</h1><p>Reaching the relay.</p></div>
     <div id="connect" class="layer hidden">
       <div class="card">
@@ -311,7 +332,7 @@
     <label class="setrow"><input type="checkbox" id="optSwap">
       <span>Swap ⌘ and Ctrl<small id="swapHint">So Copy/Paste use the shortcut you're used to when the two computers run different systems.</small></span></label>
     <label class="setrow"><input type="checkbox" id="optClip">
-      <span>Share clipboard<small>Text copied on either computer can be pasted on the other.</small></span></label>
+      <span>Share clipboard<small>Text and images copied on either computer can be pasted on the other.</small></span></label>
     <div class="setrow selrow"><span>Quality</span>
       <select id="optQuality">
         <option value="balanced">Balanced (full HD, sharp)</option>
@@ -680,6 +701,8 @@ function teardown() {
   if (rec.want) comp.detach();        // the recording keeps the last picture until reconnected
   releaseAll(false);
   if (dc) { try { dc.close(); } catch (e) {} }
+  if (bulk) { try { bulk.close(); } catch (e) {} bulk = null; }
+  incomingImages.clear();
   if (pc) { try { pc.close(); } catch (e) {} }
   pc = dc = null; offerAuth = null;
   setControlUI();
@@ -699,6 +722,8 @@ async function connect() {
     p.addTransceiver('video', { direction: 'recvonly' });
     p.addTransceiver('audio', { direction: 'recvonly' });
     const ch = dc = p.createDataChannel('control', { ordered: true });
+    const bk = bulk = p.createDataChannel('bulk', { ordered: true });   // images: never delay input
+    bk.onmessage = (ev) => { if (my === gen) onBulk(ev.data); };
     ch.onopen = () => { if (my === gen) setControlUI(); };
     ch.onclose = () => { if (my === gen && phase === 'connected') retry('The host ended the session.'); };
     ch.onmessage = (ev) => { if (my === gen) onHostMessage(ev.data); };
@@ -810,6 +835,8 @@ function onHostMessage(raw) {
     if (m.capture !== undefined) hostCapture = m.capture;
   } else if (m.t === 'audio') {
     onAudioInfo(m);
+  } else if (m.t === 'clipok' || m.t === 'cliperr') {
+    onHostAck(m);
   } else if (m.t === 'clip') {
     onHostClip(String(m.s || ''));
   }
@@ -877,17 +904,109 @@ async function onHostClip(text) {
 }
 // Paste (⌘V / Ctrl+V): give the host this computer's clipboard first, then press V there.
 function isPasteCombo(e) { return clipSync && e.code === 'KeyV' && !e.altKey && (VIEWER_MAC ? e.metaKey : e.ctrlKey); }
-function finishPaste(text) {
+async function finishPaste(text, image) {
   if (!pendingPaste) return;
   const code = pendingPaste.code; clearTimeout(pendingPaste.timer); pendingPaste = null;
+  if (image && canControl() && bulk && bulk.readyState === 'open') {
+    // An image: upload it to the host clipboard, wait until it's there, then paste.
+    toast('Sending image to the host…', null, null, { sticky: true });
+    const r = await sendImageToHost(image);
+    if (!r.ok) { toast('Couldn’t paste the image: ' + r.error); return; }
+    $('toast').classList.add('hide');
+    hostClipboard = null;
+    await pasteOnHost();
+    return;
+  }
   if (text && text !== hostClipboard && canControl()) { sendCtl({ t: 'clip', s: text }); hostClipboard = text; }
   keyDown(code); keyUp(code);
+}
+// After an upload the keys may already be released, so press the host's own
+// paste shortcut explicitly unless its modifier is still held.
+async function pasteOnHost() {
+  const mod = hostOS() === 'mac' ? 'MetaLeft' : 'ControlLeft';
+  if (keysDown.has(mod) || keysDown.has(mod.replace('Left', 'Right'))) { keyDown('KeyV'); keyUp('KeyV'); }
+  else await sendCombo([mod, 'KeyV']);
 }
 document.addEventListener('paste', (e) => {
   if (!pendingPaste) return;
   e.preventDefault();
-  finishPaste(e.clipboardData ? e.clipboardData.getData('text/plain') : null);
+  const cd = e.clipboardData;
+  const text = cd ? cd.getData('text/plain') : '';
+  let image = null;
+  if (cd && !(text && text.trim())) {      // text wins (e.g. spreadsheet cells also carry a picture)
+    for (const it of cd.items || []) if (it.kind === 'file' && /^image\//.test(it.type)) { image = it.getAsFile(); break; }
+  }
+  finishPaste(text, image);
 });
+
+/* ---------------- images on the clipboard (own "bulk" channel) ---------------- */
+let bulk = null;
+const pendingAcks = new Map(), incomingImages = new Map();
+const IMG_CHUNK = 32 * 1024;                 // raw bytes per message (must match host.py)
+function toB64(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+  return btoa(s);
+}
+async function sendImageToHost(blob) {
+  if (blob.size > 30 * 1024 * 1024) return { ok: false, error: 'it is larger than 30 MB' };
+  const id = Math.random().toString(36).slice(2, 10);
+  const u8 = new Uint8Array(await blob.arrayBuffer()), n = Math.max(1, Math.ceil(u8.length / IMG_CHUNK));
+  const ack = new Promise(res => {
+    pendingAcks.set(id, res);
+    setTimeout(() => { if (pendingAcks.delete(id)) res({ ok: false, error: 'the host did not answer' }); }, 30000);
+  });
+  for (let i = 0; i < n; i++) {
+    while (bulk && bulk.readyState === 'open' && bulk.bufferedAmount > (1 << 20)) await sleep(15);   // don't flood
+    if (!bulk || bulk.readyState !== 'open') { pendingAcks.delete(id); return { ok: false, error: 'the connection dropped' }; }
+    bulk.send(JSON.stringify({ t: 'img', id, i, n, mime: blob.type || 'image/png', d: toB64(u8.subarray(i * IMG_CHUNK, (i + 1) * IMG_CHUNK)) }));
+  }
+  return ack;
+}
+function onHostAck(m) {
+  const res = pendingAcks.get(m.id);
+  if (res) { pendingAcks.delete(m.id); res(m.t === 'clipok' ? { ok: true } : { ok: false, error: m.error || 'error' }); }
+}
+function onBulk(raw) {
+  let m; try { m = JSON.parse(raw); } catch (e) { return; }
+  if (m.t !== 'img' || !(m.n > 0) || m.n > 2000 || !(m.i >= 0 && m.i < m.n)) return;
+  let e = incomingImages.get(m.id);
+  if (!e) { e = { n: m.n, parts: new Array(m.n), got: 0, mime: m.mime || 'image/png' }; incomingImages.set(m.id, e); }
+  if (e.parts[m.i] === undefined) {
+    const bin = atob(m.d), u8 = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k);
+    e.parts[m.i] = u8; e.got++;
+  }
+  if (e.got === e.n) { incomingImages.delete(m.id); onHostImage(new Blob(e.parts, { type: e.mime })); }
+}
+function canWriteImages() { return window.isSecureContext && !!navigator.clipboard && typeof window.ClipboardItem === 'function'; }
+async function copyImageLocally(blob) {
+  await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })]);
+}
+async function onHostImage(blob) {
+  hostClipboard = null;                        // the host clipboard no longer holds our text
+  if (!clipSync) return;
+  if (canWriteImages() && document.hasFocus()) {
+    try { await copyImageLocally(blob); toast('Image copied from the host'); return; } catch (e) {}
+  }
+  showImagePanel(blob);                        // plain-HTTP pages can't write images: offer it
+}
+let imgPanelUrl = null;
+function showImagePanel(blob) {
+  if (imgPanelUrl) URL.revokeObjectURL(imgPanelUrl);
+  imgPanelUrl = URL.createObjectURL(blob);
+  $('imgclipImg').src = imgPanelUrl;
+  $('imgclipCopy').style.display = canWriteImages() ? '' : 'none';
+  $('imgclipHint').textContent = canWriteImages() ? 'Click Copy, or save it.' : 'Right-click it → “Copy image”, or save it.';
+  const p = $('imgclip'); p._blob = blob; p.classList.remove('hide');
+  clearTimeout(p._timer); p._timer = setTimeout(() => p.classList.add('hide'), 90000);
+}
+$('imgclipCopy').addEventListener('click', async () => {
+  try { await copyImageLocally($('imgclip')._blob); toast('Image copied'); $('imgclip').classList.add('hide'); }
+  catch (e) { toast('The browser refused: ' + (e.message || e)); }
+});
+$('imgclipSave').addEventListener('click', () => { saveBlob($('imgclip')._blob, fileName(new Date(), '_clipboard', 'png')); toast('Image saved to Downloads'); });
+$('imgclipClose').addEventListener('click', () => $('imgclip').classList.add('hide'));
 
 /* ---------------- control channel ---------------- */
 function canControl() { return phase === 'connected' && dc && dc.readyState === 'open' && !(hostInfo && hostInfo.viewOnly); }

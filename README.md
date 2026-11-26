@@ -124,10 +124,19 @@ The relay's own page also becomes `https://remote.example.com/`.
   scrolling is smooth with trackpads.
 - **Pointer:** a normal pointer that takes the host's shape (I-beam over text,
   hand over links, resize arrows), with no lag because it's your own pointer.
-- **Clipboard:** text copied on the host can be pasted on your computer, and
-  ⌘V / Ctrl+V pastes your computer's clipboard on the host. Turn it off in
-  Settings, or on the host with `--no-clipboard`. On a plain-HTTP page the
-  browser sometimes needs one click: a "Copy here" button appears.
+- **Clipboard: text and images.**
+  - **Copy on the host, paste on your computer.** Text and images
+    (screenshots, pictures) come over automatically.
+  - **Your computer → host:** ⌘V / Ctrl+V first puts your text or image on
+    the host's clipboard, then pastes it there. Big images show "Sending
+    image…" and keep the mouse responsive while they transfer.
+  - **Plain-HTTP pages:** browsers don't let them write images to your
+    clipboard, so a small preview appears instead. Right-click it → *Copy
+    image*, or **Save**. Over HTTPS it's copied directly.
+  - **Spreadsheet cells:** copying them puts both text and a picture on the
+    clipboard; the text is used.
+  - Images up to 30 MB. Turn sharing off in Settings, or on the host with
+    `--no-clipboard`.
 - **Quality (Settings):**
   - *Balanced* (default): a full-HD screen is sent 1:1, never shrunk.
   - *Native resolution*: even a 4K screen is sent at full size.

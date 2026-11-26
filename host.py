@@ -1515,16 +1515,77 @@ class CursorWatcher:
         return {"t": "cursor", "css": css}
 
 
+MAX_CLIP_IMAGE = 30 << 20            # bytes; bigger clipboard images aren't shared
+CLIP_CHUNK = 32 * 1024              # raw bytes per data-channel message (base64 stays < 64 KiB)
+
+
+def image_to_bgra(data):
+    """Decode PNG / JPEG / GIF / TIFF / BMP / WebP bytes -> (H, W, 4) BGRA array."""
+    import io
+    import av
+    with av.open(io.BytesIO(data)) as c:
+        frame = next(c.decode(video=0))
+        return frame.to_ndarray(format="bgra")
+
+
+def bgra_to_png(img):
+    import av
+    fr = VideoFrame.from_ndarray(np.ascontiguousarray(img), format="bgra").reformat(format="rgba")
+    c = av.CodecContext.create("png", "w")
+    c.width, c.height, c.pix_fmt = fr.width, fr.height, "rgba"
+    return b"".join(bytes(p) for p in c.encode(fr)) + b"".join(bytes(p) for p in c.encode(None))
+
+
+def dib_to_bgra(dib):
+    """Windows CF_DIB (BITMAPINFOHEADER + pixels), 24/32-bit -> BGRA array."""
+    import struct
+    size, w, h, _planes, bpp, comp = struct.unpack_from("<IiiHHI", dib, 0)
+    if bpp not in (24, 32) or comp not in (0, 3) or w <= 0 or h == 0:
+        raise ValueError("unsupported bitmap (%d bpp, compression %d)" % (bpp, comp))
+    clr_used = struct.unpack_from("<I", dib, 32)[0] if size >= 36 else 0
+    off = size + (12 if comp == 3 and size == 40 else 0) + clr_used * 4
+    top_down, h = h < 0, abs(h)
+    stride = ((w * bpp + 31) // 32) * 4
+    rows = np.frombuffer(dib, np.uint8, count=stride * h, offset=off).reshape(h, stride)
+    px = rows[:, :w * (bpp // 8)].reshape(h, w, bpp // 8)
+    if not top_down:
+        px = px[::-1]
+    out = np.empty((h, w, 4), np.uint8)
+    out[..., :3] = px[..., :3]
+    if bpp == 32 and px[..., 3].any():
+        out[..., 3] = px[..., 3]
+    else:
+        out[..., 3] = 255                      # 24-bit, or 32-bit with an unused alpha byte
+    return out
+
+
+def bgra_to_dib(img):
+    """BGRA array -> CF_DIB (32-bit, bottom-up). Transparent parts become white,
+    as apps reading CF_DIB ignore alpha (they'd show black otherwise)."""
+    import struct
+    h, w = img.shape[:2]
+    a = img[..., 3:4].astype(np.uint16)
+    rgb = (img[..., :3].astype(np.uint16) * a + 255 * (255 - a)) // 255
+    px = np.empty((h, w, 4), np.uint8)
+    px[..., :3], px[..., 3] = rgb, 255
+    header = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 32, 0, w * h * 4, 2835, 2835, 0, 0)
+    return header + px[::-1].tobytes()
+
+
 class Clipboard:
-    """The host's text clipboard: polled for changes, set from the viewer."""
+    """The host's clipboard, text and images: polled for changes, set from
+    the viewer. When both are present (e.g. copied spreadsheet cells, which
+    also carry a picture of the cells) the text wins."""
 
     def __init__(self):
         self.available = False
         self.last_seq = None
+        self.ignore_seq = None               # the change we made ourselves
         self.from_viewer = None
         try:
             if IS_MAC:
                 import AppKit
+                self._ak = AppKit
                 self._pb = AppKit.NSPasteboard.generalPasteboard()
                 self._type = AppKit.NSPasteboardTypeString
                 self.available = True
@@ -1550,6 +1611,8 @@ class Clipboard:
         u32.GetClipboardData.restype = wintypes.HANDLE
         u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
         u32.SetClipboardData.restype = wintypes.HANDLE
+        u32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+        u32.RegisterClipboardFormatW.restype = wintypes.UINT
         k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
         k32.GlobalAlloc.restype = wintypes.HGLOBAL
         k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
@@ -1567,6 +1630,7 @@ class Clipboard:
         u32.DestroyWindow.argtypes = [wintypes.HWND]
         u32.DestroyWindow.restype = wintypes.BOOL
         self._ct, self._u32, self._k32 = ctypes, u32, k32
+        self._cf_png = u32.RegisterClipboardFormatW("PNG")     # what browsers/Office/Snipping Tool use
 
     def _win_open(self, hwnd=None):
         for _ in range(10):                   # another app may hold it briefly
@@ -1574,6 +1638,51 @@ class Clipboard:
                 return True
             time.sleep(0.01)
         return False
+
+    def _win_read(self, fmt):
+        """Raw bytes of one clipboard format (clipboard must be open)."""
+        h = self._u32.GetClipboardData(fmt)
+        if not h:
+            return None
+        p = self._k32.GlobalLock(h)
+        if not p:
+            return None
+        try:
+            return self._ct.string_at(p, self._k32.GlobalSize(h))
+        finally:
+            self._k32.GlobalUnlock(h)
+
+    def _win_write(self, items):
+        """Replace the clipboard with {format: bytes}."""
+        handles = []
+        for fmt, data in items.items():
+            h = self._k32.GlobalAlloc(0x0002, len(data))      # GMEM_MOVEABLE
+            p = self._k32.GlobalLock(h) if h else None
+            if not p:
+                if h:
+                    self._k32.GlobalFree(h)
+                continue
+            self._ct.memmove(p, data, len(data))
+            self._k32.GlobalUnlock(h)
+            handles.append((fmt, h))
+        # Writing needs a window as clipboard owner (with NULL, EmptyClipboard
+        # leaves no owner and SetClipboardData may fail): a throwaway one.
+        hwnd = self._u32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
+        try:
+            if not self._win_open(hwnd):
+                for _, h in handles:
+                    self._k32.GlobalFree(h)
+                return
+            try:
+                self._u32.EmptyClipboard()
+                for fmt, h in handles:
+                    if not self._u32.SetClipboardData(fmt, h):  # on success Windows owns h
+                        self._k32.GlobalFree(h)
+            finally:
+                self._u32.CloseClipboard()
+        finally:
+            if hwnd:
+                self._u32.DestroyWindow(hwnd)
 
     def seq(self):
         return self._pb.changeCount() if IS_MAC else self._u32.GetClipboardSequenceNumber()
@@ -1586,56 +1695,63 @@ class Clipboard:
         if not self._u32.IsClipboardFormatAvailable(CF_UNICODETEXT) or not self._win_open():
             return None
         try:
-            h = self._u32.GetClipboardData(CF_UNICODETEXT)
-            if not h:
-                return None
-            p = self._k32.GlobalLock(h)
-            if not p:
-                return None
-            try:
-                n = self._k32.GlobalSize(h) // 2
-                s = self._ct.wstring_at(p, n).split("\x00", 1)[0]
-            finally:
-                self._k32.GlobalUnlock(h)
-            return s.replace("\r\n", "\n")
+            raw = self._win_read(CF_UNICODETEXT)
         finally:
             self._u32.CloseClipboard()
+        if not raw:
+            return None
+        return raw.decode("utf-16-le", "replace").split("\x00", 1)[0].replace("\r\n", "\n")
+
+    def get_image(self):
+        """-> (kind, bytes) with kind "png" / "tiff" / "dib", or None."""
+        if IS_MAC:
+            for kind, t in (("png", self._ak.NSPasteboardTypePNG), ("tiff", self._ak.NSPasteboardTypeTIFF)):
+                d = self._pb.dataForType_(t)
+                if d is not None and len(d):
+                    return kind, bytes(d)
+            return None
+        CF_DIB = 8
+        fmt = (self._cf_png if self._u32.IsClipboardFormatAvailable(self._cf_png)
+               else CF_DIB if self._u32.IsClipboardFormatAvailable(CF_DIB) else None)
+        if fmt is None or not self._win_open():
+            return None
+        try:
+            raw = self._win_read(fmt)
+        finally:
+            self._u32.CloseClipboard()
+        return (("png" if fmt == self._cf_png else "dib"), raw) if raw else None
 
     def set(self, text):
         self.from_viewer = text
         if IS_MAC:
             self._pb.clearContents()
             self._pb.setString_forType_(text, self._type)
-            return
-        data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\x00\x00"
-        h = self._k32.GlobalAlloc(0x0002, len(data))          # GMEM_MOVEABLE
-        if not h:
-            return
-        p = self._k32.GlobalLock(h)
-        if not p:
-            self._k32.GlobalFree(h)
-            return
-        self._ct.memmove(p, data, len(data))
-        self._k32.GlobalUnlock(h)
-        # Writing needs a window as clipboard owner (with NULL, EmptyClipboard
-        # leaves no owner and SetClipboardData may fail): a throwaway one.
-        hwnd = self._u32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
-        try:
-            if not self._win_open(hwnd):
-                self._k32.GlobalFree(h)
-                return
-            try:
-                self._u32.EmptyClipboard()
-                if not self._u32.SetClipboardData(13, h):    # on success Windows owns h
-                    self._k32.GlobalFree(h)
-            finally:
-                self._u32.CloseClipboard()
-        finally:
-            if hwnd:
-                self._u32.DestroyWindow(hwnd)
+        else:
+            data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\x00\x00"
+            self._win_write({13: data})
+        self.ignore_seq = self.seq()
+
+    def set_image(self, png, dib=None):
+        """Put an image on the clipboard (PNG; on Windows also as a bitmap for
+        apps like Paint that only read CF_DIB)."""
+        self.from_viewer = None
+        if IS_MAC:
+            ak = self._ak
+            rep = ak.NSBitmapImageRep.imageRepWithData_(png)
+            self._pb.clearContents()
+            self._pb.setData_forType_(png, ak.NSPasteboardTypePNG)
+            if rep is not None:
+                self._pb.setData_forType_(rep.TIFFRepresentation(), ak.NSPasteboardTypeTIFF)
+        else:
+            items = {self._cf_png: png}
+            if dib is not None:
+                items[8] = dib
+            self._win_write(items)
+        self.ignore_seq = self.seq()
 
     def poll(self):
-        """Text newly copied on the host (not echoes of the viewer's), else None."""
+        """What was newly copied on the host (not our own echoes):
+        ("text", str) / ("image", kind, bytes) / None."""
         if not self.available:
             return None
         try:
@@ -1643,14 +1759,17 @@ class Clipboard:
             if s == self.last_seq:
                 return None
             first, self.last_seq = self.last_seq is None, s
-            if first:
-                return None        # only changes made during the session are shared
+            if first or s == self.ignore_seq:
+                return None        # only changes made on the host during the session
             text = self.get()
+            if text and text.strip():
+                return None if text == self.from_viewer else ("text", text[:200000])
+            img = self.get_image()
         except Exception:  # noqa: BLE001
             return None
-        if not text or text == self.from_viewer:
-            return None
-        return text[:200000]
+        if img and len(img[1]) <= MAX_CLIP_IMAGE:
+            return ("image",) + img
+        return None
 
 
 def screen_locked():
@@ -1742,9 +1861,19 @@ class Session:
         self.last_seen = time.monotonic()
         self.status_sent = None
         self.clip_on = True
+        self.bulk = None                      # data channel for images
+        self._incoming = {}                   # image uploads in progress
 
         @self.pc.on("datachannel")
         def on_datachannel(channel):
+            if channel.label == "bulk":       # images (big): own channel, so input never waits
+                self.bulk = channel
+
+                @channel.on("message")
+                def on_bulk_message(message):
+                    self.last_seen = time.monotonic()
+                    self.on_bulk(message)
+                return
             self.channel = channel
             self.last_seen = time.monotonic()
 
@@ -1793,6 +1922,61 @@ class Session:
         if self.audio is not None and self.audio.sid is None and not self.closed:
             await self.audio.switch(src.default_id())
             self.send_audio()
+
+    # ---- images on the clipboard (both ways), over the "bulk" channel ----
+    def send_image(self, png):
+        ch = self.bulk
+        if ch is None or ch.readyState != "open":
+            return
+        iid, n = secrets.token_hex(4), max(1, -(-len(png) // CLIP_CHUNK))
+        for i in range(n):
+            part = png[i * CLIP_CHUNK:(i + 1) * CLIP_CHUNK]
+            ch.send(json.dumps({"t": "img", "id": iid, "i": i, "n": n, "mime": "image/png",
+                                "d": base64.b64encode(part).decode("ascii")}))
+
+    def on_bulk(self, raw):
+        try:
+            m = json.loads(raw)
+            if m.get("t") != "img":
+                return
+            iid, i, n = str(m.get("id", ""))[:32], int(m.get("i", -1)), int(m.get("n", 0))
+            part = base64.b64decode(str(m.get("d", "")))
+        except (ValueError, TypeError):
+            return
+        now = time.monotonic()
+        for k in [k for k, v in self._incoming.items() if now - v["at"] > 120]:
+            self._incoming.pop(k, None)               # abandoned uploads
+        if not iid or not 0 <= i < n or n > MAX_CLIP_IMAGE // CLIP_CHUNK + 2:
+            return
+        e = self._incoming.setdefault(iid, {"n": n, "parts": {}, "size": 0, "at": now})
+        if i not in e["parts"]:
+            e["parts"][i] = part
+            e["size"] += len(part)
+        if e["size"] > MAX_CLIP_IMAGE:
+            self._incoming.pop(iid, None)
+            self.send({"t": "cliperr", "id": iid, "error": "image too large"})
+        elif len(e["parts"]) == e["n"]:
+            self._incoming.pop(iid, None)
+            self.host.spawn(self.receive_image(iid, b"".join(e["parts"][k] for k in range(e["n"]))))
+
+    async def receive_image(self, iid, data):
+        """Viewer pasted an image: put it on the host clipboard, then tell the
+        viewer (it presses Ctrl/⌘+V only after this)."""
+        cb = self.host.clipboard
+        if cb is None or not cb.available or not self.clip_on or self.input is None:
+            self.send({"t": "cliperr", "id": iid, "error": "clipboard sharing is off on the host"})
+            return
+
+        def convert():
+            img = image_to_bgra(data)
+            png = data if data[:8] == b"\x89PNG\r\n\x1a\n" else bgra_to_png(img)
+            return png, (bgra_to_dib(img) if IS_WIN else None)
+        try:
+            png, dib = await asyncio.get_running_loop().run_in_executor(None, convert)
+            cb.set_image(png, dib)
+            self.send({"t": "clipok", "id": iid})
+        except Exception as e:  # noqa: BLE001
+            self.send({"t": "cliperr", "id": iid, "error": str(e) or e.__class__.__name__})
 
     def send_audio(self):
         """Which sound sources the host has, and which one this viewer hears."""
@@ -1965,6 +2149,7 @@ class Host:
         self.sources = AudioSources(args) if args.audio else None
         self.cursor = CursorWatcher()
         self.clipboard = Clipboard() if args.clipboard and not args.view_only else None
+        self._clip_busy = False
         self.awake = KeepAwake()
 
     def on_viewer_arrived(self, session):
@@ -1978,6 +2163,24 @@ class Host:
                 session.input.mouse.position = (x, y)
             except Exception:  # noqa: BLE001
                 pass
+
+    async def share_image(self, kind, data):
+        """An image was copied on the host: make it PNG (off the event loop)
+        and send it to every viewer that shares the clipboard."""
+        try:
+            if kind == "png":
+                end = data.rfind(b"IEND")             # Windows pads clipboard memory
+                png = data[:end + 8] if end > 0 else data
+            else:
+                png = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: bgra_to_png(dib_to_bgra(data) if kind == "dib" else image_to_bgra(data)))
+            for s in list(self.sessions.values()):
+                if s.connected and not s.closed and s.clip_on:
+                    s.send_image(png)
+        except Exception as e:  # noqa: BLE001
+            log("couldn't share the copied image:", e)
+        finally:
+            self._clip_busy = False
 
     async def services(self):
         """Pointer shape, clipboard, lock/black-screen status, keep-awake."""
@@ -1993,12 +2196,15 @@ class Host:
             if msg is not None:
                 for s in live:
                     s.send(msg)
-            if self.clipboard is not None and tick % 6 == 0:
-                text = self.clipboard.poll()
-                if text:
+            if self.clipboard is not None and tick % 6 == 0 and not self._clip_busy:
+                got = self.clipboard.poll()
+                if got and got[0] == "text":
                     for s in live:
                         if s.clip_on:
-                            s.send({"t": "clip", "s": text})
+                            s.send({"t": "clip", "s": got[1]})
+                elif got:
+                    self._clip_busy = True
+                    self.spawn(self.share_image(got[1], got[2]))
             if tick % 12 == 0:
                 locked = screen_locked()
                 for s in live:
