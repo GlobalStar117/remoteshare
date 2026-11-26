@@ -807,6 +807,7 @@ function onHostMessage(raw) {
     setControlUI();
   } else if (m.t === 'status') {
     hostStatus = m.state === 'ok' ? null : m; renderBanner();
+    if (m.capture !== undefined) hostCapture = m.capture;
   } else if (m.t === 'audio') {
     onAudioInfo(m);
   } else if (m.t === 'clip') {
@@ -816,7 +817,7 @@ function onHostMessage(raw) {
 $('monSel').addEventListener('change', (e) => { sendCtl({ t: 'monitor', i: Number(e.target.value) }); video.focus(); });
 
 /* ---------------- status banner (why the picture may be black) ---------------- */
-let hostStatus = null, noVideo = null;
+let hostStatus = null, noVideo = null, hostCapture = null;
 function setNoVideo(on, packets, lost) { noVideo = on ? { packets, lost } : null; renderBanner(); }
 function renderBanner() {
   const b = $('banner'); if (!b) return;
@@ -1641,11 +1642,13 @@ const fmtRate = (kbps) => kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : kb
   if (pc && phase === 'connected' && !statsEl.classList.contains('hide')) {
     try {
       const stats = await pc.getStats();
-      let fps = 0, kbps = 0, rtt = 0, pairId = null; const byId = new Map();
+      let fps = 0, kbps = 0, rtt = 0, pairId = null, codecId = null, hwDecode = ''; const byId = new Map();
       stats.forEach(r => {
         byId.set(r.id, r);
         if (r.type === 'inbound-rtp' && r.kind === 'video') {
           fps = Math.round(r.framesPerSecond || 0);
+          codecId = r.codecId;
+          if (r.powerEfficientDecoder) hwDecode = ' (HW decode)';
           if (lastTs && r.timestamp > lastTs) kbps = Math.round((r.bytesReceived - lastBytes) * 8 / (r.timestamp - lastTs));
           lastBytes = r.bytesReceived; lastTs = r.timestamp;
         }
@@ -1659,7 +1662,11 @@ const fmtRate = (kbps) => kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : kb
         const lc = byId.get(pair.localCandidateId);
         route = lc ? (lc.candidateType === 'relay' ? 'via TURN/' + String(lc.relayProtocol || 'udp').toUpperCase() : 'direct') : '';
       }
-      statsEl.textContent = `${video.videoWidth}×${video.videoHeight}  ${fps} fps  ${fmtRate(kbps)}  ${rtt} ms  ${route}`;
+      const codec = (byId.get(codecId)?.mimeType || '').replace(/^video\//, '');
+      const enc = hostInfo && hostInfo.encoder ? hostInfo.encoder.replace(/^H\.264 /, '') : '';
+      const cap = { dxgi: 'DXGI', gdi: 'GDI', screen: '' }[hostCapture] ?? '';
+      statsEl.textContent = `${video.videoWidth}×${video.videoHeight}  ${fps} fps  ${fmtRate(kbps)}  ${rtt} ms  ${route}`
+        + (codec ? `  ·  ${codec}${hwDecode}` + (codec === 'H264' && enc ? ' ' + enc : '') : '') + (cap ? `  ·  ${cap}` : '');
     } catch (e) {}
   }
   setTimeout(pollStats, 1000);

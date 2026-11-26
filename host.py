@@ -78,7 +78,8 @@ import aiohttp
 from av import VideoFrame, AudioFrame
 from av.video.frame import PictureType
 from aiortc import (RTCPeerConnection, RTCSessionDescription, RTCConfiguration,
-                    RTCIceServer, MediaStreamTrack)
+                    RTCIceServer, MediaStreamTrack, RTCRtpSender)
+from aiortc.codecs.h264 import H264Encoder
 from aiortc.mediastreams import MediaStreamError, VIDEO_TIME_BASE, VIDEO_CLOCK_RATE
 from pynput.mouse import Controller as MouseController, Button
 from pynput.keyboard import Controller as KeyboardController, Key, KeyCode
@@ -444,6 +445,265 @@ def make_input():
     return MacInput() if IS_MAC else WinInput() if IS_WIN else BaseInput()
 
 
+# ---- video encoding ----------------------------------------------------------
+# H.264 by default: browsers decode it in hardware. It is encoded on the GPU
+# when this computer has a GPU encoder that hands every frame straight back
+# (NVIDIA NVENC and Intel Quick Sync usually do), otherwise by x264 on the CPU,
+# tuned for zero latency (~2 ms per 720p frame). GPU encoders that hold frames
+# back (one frame = +33 ms) are skipped: latency matters more than CPU here.
+# Chosen once at startup by actually trying each one (`--encoder` overrides).
+VP8_VIDEO = {"codec": "vp8", "encoder": "libvpx", "label": "VP8 on CPU", "pix_fmt": "yuv420p", "options": {}}
+VIDEO = dict(VP8_VIDEO)
+H264_OPTIONS = {
+    "h264_nvenc": {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "rc": "cbr",
+                   "forced-idr": "1", "rc-lookahead": "0", "profile": "baseline"},
+    "h264_qsv": {"preset": "veryfast", "async_depth": "1", "look_ahead": "0", "forced_idr": "1",
+                 "profile": "baseline"},
+    "h264_amf": {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr",
+                 "profile": "constrained_baseline", "header_insertion_mode": "idr"},
+    "h264_mf": {"hw_encoding": "1", "scenario": "display_remoting", "rate_control": "cbr"},
+    "h264_videotoolbox": {"realtime": "1", "allow_sw": "0", "profile": "baseline"},
+    "libx264": {"preset": "ultrafast", "tune": "zerolatency", "profile": "baseline"},
+}
+GPU_ENCODERS = {"windows": ["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"],
+                "mac": ["h264_videotoolbox"], "linux": ["h264_nvenc"]}
+ENCODER_NAMES = {"h264_nvenc": "NVIDIA NVENC", "h264_qsv": "Intel Quick Sync", "h264_amf": "AMD AMF",
+                 "h264_mf": "Windows Media Foundation", "h264_videotoolbox": "Apple VideoToolbox",
+                 "libx264": "x264", "libvpx": "libvpx"}
+
+
+def _encoder_thread_init():
+    if IS_WIN:                        # Media Foundation & co. want COM on their thread
+        try:
+            import ctypes
+            ctypes.windll.ole32.CoInitializeEx(None, 0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# Every H.264 encode runs on this one thread: GPU encoders like a stable thread.
+ENCODE_POOL = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="encode",
+                                                    initializer=_encoder_thread_init)
+
+
+def _probe_encoder(name, pix_fmt, options, w=1280, h=720, frames=10):
+    """Encode a few moving test frames. -> (works, no_delay, median ms per frame)"""
+    import av
+    c = av.CodecContext.create(name, "w")
+    c.width, c.height, c.pix_fmt = w, h, pix_fmt
+    c.time_base = fractions.Fraction(1, VIDEO_CLOCK_RATE)
+    c.framerate = fractions.Fraction(30, 1)
+    c.bit_rate, c.max_b_frames, c.gop_size = 3_000_000, 0, 3600
+    c.options = dict(options)
+    base = np.random.default_rng(7).integers(0, 256, (h, w, 3), dtype=np.uint8)
+    times, same_call, got = [], 0, 0
+    for i in range(frames):
+        a = base.copy()
+        a[:, (i * 37) % w:(i * 37) % w + 48] = 255
+        f = VideoFrame.from_ndarray(a, format="rgb24").reformat(format=pix_fmt)
+        f.pts, f.time_base = i * 3000, fractions.Fraction(1, VIDEO_CLOCK_RATE)
+        t = time.perf_counter()
+        packets = c.encode(f)
+        times.append((time.perf_counter() - t) * 1000)
+        for p in packets:
+            got += 1
+            if p.pts is not None and int(p.pts) == i * 3000:
+                same_call += 1
+    return got > 0, same_call >= frames - 1, sorted(times)[len(times) // 2]
+
+
+def _with_timeout(fn, seconds):
+    box = {}
+
+    def run():
+        _encoder_thread_init()
+        try:
+            box["r"] = fn()
+        except Exception as e:  # noqa: BLE001
+            box["e"] = e
+    t = threading.Thread(target=run, name="probe", daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise TimeoutError("no answer within %d s" % seconds)
+    if "e" in box:
+        raise box["e"]
+    return box["r"]
+
+
+def select_video_encoder(mode):
+    """Fill VIDEO. mode: auto | hardware | software | vp8. Returns notes to log."""
+    global VIDEO
+    notes = []
+    if mode == "vp8":
+        VIDEO = dict(VP8_VIDEO)
+        return notes
+    import av
+    available = av.codecs_available
+    delayed = None
+    for name in (GPU_ENCODERS.get(OS_NAME, []) if mode in ("auto", "hardware") else []):
+        if name not in available:
+            continue
+        label = ENCODER_NAMES[name]
+        try:
+            works, no_delay, ms = _with_timeout(lambda n=name: _probe_encoder(n, "nv12", H264_OPTIONS[n]), 12)
+        except Exception as e:  # noqa: BLE001  (no such GPU, driver too old...)
+            notes.append("%s not usable (%s)" % (label, str(e).splitlines()[0][:80] or e.__class__.__name__))
+            continue
+        if not works:
+            notes.append("%s gave no output" % label)
+        elif no_delay:
+            VIDEO = {"codec": "h264", "encoder": name, "label": "H.264 on GPU (%s)" % label,
+                     "pix_fmt": "nv12", "options": H264_OPTIONS[name], "ms": ms}
+            return notes
+        else:
+            notes.append("%s works but holds frames back (+1 frame delay)%s"
+                         % (label, "" if mode == "hardware" else ": skipped"))
+            delayed = delayed or (name, ms)
+    if mode == "hardware" and delayed:
+        name, ms = delayed
+        VIDEO = {"codec": "h264", "encoder": name, "label": "H.264 on GPU (%s)" % ENCODER_NAMES[name],
+                 "pix_fmt": "nv12", "options": H264_OPTIONS[name], "ms": ms}
+        return notes
+    try:
+        works, _, ms = _with_timeout(lambda: _probe_encoder("libx264", "yuv420p", H264_OPTIONS["libx264"]), 12)
+    except Exception as e:  # noqa: BLE001
+        works, ms = False, 0
+        notes.append("x264 not usable (%s)" % e)
+    if works:
+        VIDEO = {"codec": "h264", "encoder": "libx264", "label": "H.264 on CPU (x264)",
+                 "pix_fmt": "yuv420p", "options": H264_OPTIONS["libx264"], "ms": ms}
+    else:
+        VIDEO = dict(VP8_VIDEO)
+    return notes
+
+
+class FastH264Encoder(H264Encoder):
+    """aiortc's H.264 packetizer, fed by the encoder chosen above (GPU or x264,
+    tuned for zero latency), always on the one encode thread."""
+
+    def __init__(self):
+        super().__init__()
+        self.name, self.pix_fmt = VIDEO["encoder"], VIDEO["pix_fmt"]
+        self.opts = dict(VIDEO["options"])
+        self.ctx, self.made, self.rate = None, 0.0, 0
+        self.sps = self.pps = None
+
+    def encode(self, frame, force_keyframe=False):
+        return ENCODE_POOL.submit(H264Encoder.encode, self, frame, force_keyframe).result()
+
+    def _open(self, w, h):
+        import av
+        c = av.CodecContext.create(self.name, "w")
+        c.width, c.height, c.pix_fmt = w, h, self.pix_fmt
+        c.time_base = fractions.Fraction(1, VIDEO_CLOCK_RATE)
+        c.framerate = fractions.Fraction(30, 1)
+        rate = self.target_bitrate
+        c.bit_rate, c.max_b_frames, c.gop_size = rate, 0, 30 * 120
+        opts = dict(self.opts)
+        opts.setdefault("maxrate", str(rate))
+        opts.setdefault("bufsize", str(rate // 2))       # keeps key frames from spiking latency
+        c.options = opts
+        self.ctx, self.rate, self.made = c, rate, time.monotonic()
+
+    def _encode_frame(self, frame, force_keyframe):
+        rate, now, c = self.target_bitrate, time.monotonic(), self.ctx
+        if c is not None and (frame.width != c.width or frame.height != c.height):
+            c = self.ctx = None
+        elif c is not None and abs(rate - self.rate) > 0.3 * self.rate and now - self.made > 4:
+            if self.name in ("h264_nvenc", "h264_qsv"):       # these follow bitrate live
+                try:
+                    c.bit_rate, self.rate = rate, rate
+                except Exception:  # noqa: BLE001
+                    c = self.ctx = None
+            else:                                             # others: reopen (new key frame)
+                c = self.ctx = None
+        if c is None:
+            self._open(frame.width, frame.height)
+            c, force_keyframe = self.ctx, True
+        if frame.format.name != self.pix_fmt:
+            converted = frame.reformat(format=self.pix_fmt)
+            converted.pts, converted.time_base = frame.pts, frame.time_base
+            frame = converted
+        frame.pict_type = PictureType.I if force_keyframe else PictureType.NONE
+        try:
+            packets = c.encode(frame)
+        except Exception as e:  # noqa: BLE001
+            if self.name == "libx264":
+                raise
+            log("video: %s failed (%s); switching to x264" % (ENCODER_NAMES.get(self.name, self.name), e))
+            self.name, self.pix_fmt, self.opts = "libx264", "yuv420p", dict(H264_OPTIONS["libx264"])
+            self.ctx = None
+            return []
+        nals = list(self._split_bitstream(b"".join(bytes(p) for p in packets)))
+        return self._with_parameter_sets(nals, c)
+
+    def _with_parameter_sets(self, nals, c):
+        """Browsers need SPS+PPS right before every key frame; some GPU
+        encoders only put them in the stream header. Also drop padding."""
+        out, has_sps, idr = [], False, False
+        for n in nals:
+            if not n:
+                continue
+            t = n[0] & 0x1F
+            if t == 7:
+                self.sps, has_sps = n, True
+            elif t == 8:
+                self.pps = n
+            elif t == 5:
+                idr = True
+            if t not in (9, 12):              # access-unit delimiter, filler
+                out.append(n)
+        if idr and not has_sps:
+            if self.sps is None or self.pps is None:
+                self._sets_from_extradata(c)
+            if self.sps is not None and self.pps is not None:
+                out = [self.sps, self.pps] + out
+        return out
+
+    def _sets_from_extradata(self, c):
+        ed = bytes(c.extradata or b"")
+        if not ed:
+            return
+        if ed[0] == 1 and len(ed) > 7:                        # avcC layout
+            pos = 6
+            for _ in range(ed[5] & 0x1F):                     # SPS count, then 2-byte length + data
+                n = int.from_bytes(ed[pos:pos + 2], "big")
+                self.sps, pos = ed[pos + 2:pos + 2 + n], pos + 2 + n
+            if pos < len(ed):
+                count, pos = ed[pos], pos + 1                 # PPS count, then 2-byte length + data
+                for _ in range(count):
+                    n = int.from_bytes(ed[pos:pos + 2], "big")
+                    self.pps, pos = ed[pos + 2:pos + 2 + n], pos + 2 + n
+        else:                                                 # Annex B
+            for n in self._split_bitstream(ed):
+                if n and n[0] & 0x1F == 7:
+                    self.sps = n
+                elif n and n[0] & 0x1F == 8:
+                    self.pps = n
+
+
+def install_video_encoder():
+    """Make aiortc use FastH264Encoder whenever H.264 is negotiated."""
+    import aiortc.rtcrtpsender as sender_mod
+    original = sender_mod.get_encoder
+
+    def get_encoder(codec):
+        if VIDEO["codec"] == "h264" and codec.mimeType.lower() == "video/h264":
+            return FastH264Encoder()
+        return original(codec)
+    sender_mod.get_encoder = get_encoder
+
+
+def prefer_h264(pc):
+    """Ask for H.264 first in the answer (VP8 stays as the fallback)."""
+    caps = RTCRtpSender.getCapabilities("video").codecs
+    h264 = [c for c in caps if c.mimeType.lower() == "video/h264"]
+    if h264:
+        t = pc.addTransceiver("video", direction="sendonly")
+        t.setCodecPreferences(h264 + [c for c in caps if c not in h264])
+
+
 # ---- screen ----------------------------------------------------------------
 def list_monitors():
     with MSS() as sct:
@@ -472,6 +732,68 @@ QUALITY = {               # viewer-selectable: (max width, fps); None = host fla
 IDLE_FPS = 6              # capture rate while nothing on screen changes
 
 
+DXGI_WANTED = IS_WIN          # --capture gdi turns it off
+
+
+class DxgiScreen:
+    """Windows Desktop Duplication (DXGI, through dxcam): the graphics card
+    hands over the screen image in ~1-3 ms instead of ~15-30 ms with GDI, and
+    reports when nothing changed, so a still screen costs almost nothing.
+    One per screen, shared by every viewer of that screen."""
+
+    _lock = threading.Lock()
+    _open = {}
+
+    @classmethod
+    def acquire(cls, geom):
+        key = (geom["left"], geom["top"], geom["width"], geom["height"])
+        with cls._lock:
+            inst = cls._open.get(key)
+            if inst is None:
+                inst = cls._open[key] = cls(key)
+            inst.refs += 1
+            return inst
+
+    def __init__(self, key):
+        if "comtypes" not in sys.modules:
+            sys.coinit_flags = 0                # multithreaded COM, like the rest of the host
+        import dxcam
+        factory = vars(dxcam).get("__factory")
+        hit = None
+        for d, outputs in enumerate(getattr(factory, "outputs", [])):
+            for o, out in enumerate(outputs):
+                out.update_desc()
+                r = out.desc.DesktopCoordinates
+                if (r.left, r.top, r.right - r.left, r.bottom - r.top) == key:
+                    hit = (d, o)
+        if hit is None:
+            raise RuntimeError("this screen isn't a DXGI output (another graphics adapter?)")
+        self.cam = dxcam.create(device_idx=hit[0], output_idx=hit[1], output_color="BGRA",
+                                processor_backend="numpy", max_buffer_len=2)
+        self.key, self.refs, self.seq, self.frame = key, 0, 0, None
+        self.lock = threading.Lock()
+
+    def poll(self):
+        """-> (sequence number, newest BGRA image or None). The number only
+        changes when the screen did."""
+        with self.lock:
+            img = self.cam.grab(new_frame_only=True)
+            if img is not None:
+                self.frame, self.seq = img, self.seq + 1
+            return self.seq, self.frame
+
+    def release(self):
+        with DxgiScreen._lock:
+            self.refs -= 1
+            if self.refs > 0:
+                return
+            DxgiScreen._open.pop(self.key, None)
+        try:
+            self.cam.release()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class ScreenTrack(MediaStreamTrack):
     """Captures one monitor on its own thread and always hands the encoder the
     NEWEST frame (no queue, so no added latency). Unchanged frames are skipped
@@ -493,6 +815,7 @@ class ScreenTrack(MediaStreamTrack):
         self.index = resolve_monitor(monitor, self.monitors)
         self.geom = self.monitors[self.index]
         self.status, self.detail = "ok", ""
+        self.capture = "gdi" if IS_WIN else "screen"
         self._want = self.index
         self._evloop = asyncio.get_running_loop()
         self._new = asyncio.Event()
@@ -519,19 +842,20 @@ class ScreenTrack(MediaStreamTrack):
         self._frame = frame
         self._new.set()
 
-    def _convert(self, shot):
-        img = np.frombuffer(shot.raw, np.uint8).reshape(shot.height, shot.width, 4)
+    def _convert(self, img):
+        h, w = img.shape[:2]
         black = int(img[::29, ::29, :3].max()) < 8
         vf = VideoFrame.from_ndarray(img, format="bgra")
-        tw = shot.width
+        tw = w
         if self.max_width and tw > self.max_width:
             tw = self.max_width
         tw -= tw % 2
-        th = max(2, round(shot.height * tw / shot.width) // 2 * 2)
-        if (tw, th) != (shot.width, shot.height):
-            vf = vf.reformat(width=tw, height=th, format="yuv420p", interpolation="AREA")
+        th = max(2, round(h * tw / w) // 2 * 2)
+        fmt = VIDEO["pix_fmt"]                  # what the video encoder wants
+        if (tw, th) != (w, h):
+            vf = vf.reformat(width=tw, height=th, format=fmt, interpolation="AREA")
         else:
-            vf = vf.reformat(format="yuv420p")
+            vf = vf.reformat(format=fmt)
         return vf, black
 
     def _post(self, fn, *args):
@@ -543,75 +867,107 @@ class ScreenTrack(MediaStreamTrack):
 
     def _run(self):
         sct, refreshed, prev, area = None, 0.0, None, None
+        dx, dx_seq, dx_retry, dx_note = None, -1, 0.0, 0.0
         last_pub = last_change = err_at = 0.0
         black_since, size = None, None
         nxt = time.monotonic()
-        while not self._halt.is_set():
-            now = time.monotonic()
-            try:
-                if sct is None or self._want != self.index or now - refreshed > 3:
-                    if sct is not None:
-                        sct.close()
-                    sct = MSS()                     # fresh instance = fresh monitor layout
-                    self.monitors = [dict(m) for m in sct.monitors]
-                    if not 0 <= self._want < len(self.monitors):
-                        self._want = resolve_monitor(None, self.monitors)
-                    self.index = self._want
-                    self.geom = self.monitors[self.index]
-                    refreshed = now
-                    g = self.geom
-                    if (self.index, g["left"], g["top"], g["width"], g["height"]) != area:
-                        area, prev = (self.index, g["left"], g["top"], g["width"], g["height"]), None
-                shot = sct.grab(self.geom)
-                raw = shot.raw
-                if prev is None or raw != prev or (self.max_width, self.fps) != size:
-                    prev, size, last_change = raw, (self.max_width, self.fps), now
-                    frame, black = self._convert(shot)
-                    if not self._post(self._publish, frame):
-                        break
-                    last_pub = now
-                    if black:
-                        black_since = black_since or now
-                    else:
-                        black_since = None
-                elif now - last_pub > 1.0:          # keep-alive while nothing changes
-                    if not self._post(self._new.set):
-                        break
-                    last_pub = now
-                if black_since and now - black_since > 3:
-                    self.status, self.detail = "black", ""
-                else:
-                    self.status, self.detail = "ok", ""
-            except Exception as e:  # noqa: BLE001  (screen locked, display asleep...)
-                self.status, self.detail = "error", "%s: %s" % (e.__class__.__name__, e)
-                if now - err_at > 10:
-                    log("capture error (%s); retrying" % self.detail)
-                    err_at = now
+        try:
+            while not self._halt.is_set():
+                now = time.monotonic()
                 try:
-                    if sct is not None:
-                        sct.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                sct, prev, area = None, None, None
-                if self._frame is None:             # something to show meanwhile
-                    blank = VideoFrame.from_ndarray(np.zeros((360, 640, 3), np.uint8), format="rgb24")
-                    if not self._post(self._publish, blank):
-                        break
-                elif now - last_pub > 1.0:
-                    if not self._post(self._new.set):
-                        break
-                    last_pub = now
-                self._halt.wait(0.5)
-                continue
-            fast = now < self._busy_until or now - last_change < 1.0
-            nxt += 1.0 / (self.fps if fast else IDLE_FPS)
-            delay = nxt - time.monotonic()
-            if delay < -0.1:
-                nxt = time.monotonic()               # fell behind: don't burst
-            elif delay > 0:
-                self._halt.wait(delay)
-        if sct is not None:
-            sct.close()
+                    if sct is None or self._want != self.index or now - refreshed > 3:
+                        if sct is not None:
+                            sct.close()
+                        sct = MSS()                 # fresh instance = fresh monitor layout
+                        self.monitors = [dict(m) for m in sct.monitors]
+                        if not 0 <= self._want < len(self.monitors):
+                            self._want = resolve_monitor(None, self.monitors)
+                        self.index = self._want
+                        self.geom = self.monitors[self.index]
+                        refreshed = now
+                        g = self.geom
+                        if (self.index, g["left"], g["top"], g["width"], g["height"]) != area:
+                            area, prev, dx_seq = (self.index, g["left"], g["top"], g["width"], g["height"]), None, -1
+                            if dx is not None:
+                                dx.release()
+                                dx = None
+                    # Fast GPU capture on Windows (one screen at a time; "all screens" uses GDI).
+                    if dx is None and DXGI_WANTED and self.index != 0 and now >= dx_retry:
+                        try:
+                            dx, dx_seq = DxgiScreen.acquire(self.geom), -1
+                        except Exception as e:  # noqa: BLE001
+                            dx_retry = now + 60
+                            if now - dx_note > 300:
+                                log("fast capture (DXGI) unavailable here (%s); using GDI" % e)
+                                dx_note = now
+                    img, changed = None, False
+                    if dx is not None:
+                        try:
+                            seq, frame = dx.poll()
+                        except Exception as e:  # noqa: BLE001  (desktop switch, driver reset...)
+                            log("fast capture (DXGI) interrupted (%s); using GDI for now" % e)
+                            dx.release()
+                            dx, dx_retry = None, now + 5
+                        else:
+                            if frame is not None:   # None = no picture yet: use GDI once
+                                img, changed, dx_seq = frame, seq != dx_seq, seq
+                    self.capture = "dxgi" if img is not None else ("gdi" if IS_WIN else "screen")
+                    if img is None:
+                        shot = sct.grab(self.geom)
+                        raw = shot.raw
+                        img = np.frombuffer(raw, np.uint8).reshape(shot.height, shot.width, 4)
+                        changed, prev = prev is None or raw != prev, raw
+                    if changed or (self.max_width, self.fps) != size:
+                        size, last_change = (self.max_width, self.fps), now
+                        frame, black = self._convert(img)
+                        if not self._post(self._publish, frame):
+                            break
+                        last_pub = now
+                        if black:
+                            black_since = black_since or now
+                        else:
+                            black_since = None
+                    elif now - last_pub > 1.0:      # keep-alive while nothing changes
+                        if not self._post(self._new.set):
+                            break
+                        last_pub = now
+                    if black_since and now - black_since > 3:
+                        self.status, self.detail = "black", ""
+                    else:
+                        self.status, self.detail = "ok", ""
+                except Exception as e:  # noqa: BLE001  (screen locked, display asleep...)
+                    self.status, self.detail = "error", "%s: %s" % (e.__class__.__name__, e)
+                    if now - err_at > 10:
+                        log("capture error (%s); retrying" % self.detail)
+                        err_at = now
+                    try:
+                        if sct is not None:
+                            sct.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    sct, prev, area = None, None, None
+                    if self._frame is None:         # something to show meanwhile
+                        blank = VideoFrame.from_ndarray(np.zeros((360, 640, 3), np.uint8), format="rgb24")
+                        if not self._post(self._publish, blank):
+                            break
+                    elif now - last_pub > 1.0:
+                        if not self._post(self._new.set):
+                            break
+                        last_pub = now
+                    self._halt.wait(0.5)
+                    continue
+                fast = now < self._busy_until or now - last_change < 1.0
+                nxt += 1.0 / (self.fps if fast else IDLE_FPS)
+                delay = nxt - time.monotonic()
+                if delay < -0.1:
+                    nxt = time.monotonic()           # fell behind: don't burst
+                elif delay > 0:
+                    self._halt.wait(delay)
+        finally:
+            if dx is not None:
+                dx.release()
+            if sct is not None:
+                sct.close()
 
     async def recv(self):
         if self.readyState != "live":
@@ -1372,6 +1728,8 @@ class Session:
                 await self.close()
 
     async def negotiate(self, offer_sdp):
+        if VIDEO["codec"] == "h264":
+            prefer_h264(self.pc)            # VP8 remains the fallback (e.g. Firefox without H.264)
         await self.pc.setRemoteDescription(RTCSessionDescription(offer_sdp, "offer"))
         self.video = ScreenTrack(self.args.monitor, self.args.max_width, self.args.fps)
         self.pc.addTrack(self.video)
@@ -1437,7 +1795,8 @@ class Session:
                    "version": VERSION, "viewOnly": self.input is None,
                    "monitors": mons, "monitor": v.index if v else 1,
                    "audio": self.host.sources is not None,
-                   "clipboard": bool(self.host.clipboard and self.host.clipboard.available)})
+                   "clipboard": bool(self.host.clipboard and self.host.clipboard.available),
+                   "encoder": VIDEO["label"]})
 
     def send_status(self, locked):
         """Tell the viewer why the picture may be black or frozen."""
@@ -1445,7 +1804,8 @@ class Session:
         state = v.status if v else "ok"
         if locked or (locked is None and IS_WIN and state != "ok"):
             state = "locked"
-        msg = {"t": "status", "state": state, "detail": v.detail if v else "", "os": OS_NAME}
+        msg = {"t": "status", "state": state, "detail": v.detail if v else "", "os": OS_NAME,
+               "capture": v.capture if v else None}
         if msg != self.status_sent:
             self.status_sent = msg
             self.send(msg)
@@ -1877,6 +2237,11 @@ def parse():
     p.add_argument("--audio-source", choices=("auto", "system", "mic"), default="auto",
                    help="auto = system sound on Windows, default input on macOS")
     p.add_argument("--audio-device", default=None, help="input device index or name (mic source)")
+    p.add_argument("--encoder", choices=("auto", "hardware", "software", "vp8"), default="auto",
+                   help="auto = H.264 on a zero-delay GPU encoder, else x264; hardware = any GPU "
+                        "encoder; software = x264; vp8 = the old VP8 encoder")
+    p.add_argument("--capture", choices=("auto", "dxgi", "gdi"), default="auto",
+                   help="Windows screen capture: DXGI (fast, GPU) with GDI fallback, or GDI only")
     p.add_argument("--log", default=None, help="append output to this file")
     if IS_WIN:
         p.add_argument("--background", choices=("start", "stop", "status"),
@@ -2032,6 +2397,12 @@ def main():
         pass
 
     tune_encoders(args.max_bitrate)
+    global DXGI_WANTED
+    DXGI_WANTED = IS_WIN and args.capture != "gdi"
+    print("[host] choosing the video encoder…", flush=True)
+    for note in select_video_encoder(args.encoder):
+        log("video: " + note)
+    install_video_encoder()
     key = derive_key(password, name)
     mons = list_monitors()
     mi = resolve_monitor(args.monitor, mons)
@@ -2044,6 +2415,9 @@ def main():
     print("   screen   : %s %dx%d  (%d screen%s), max width %s, %d fps"
           % ("all" if mi == 0 else "#%d" % mi, m["width"], m["height"], len(mons) - 1,
              "" if len(mons) == 2 else "s", args.max_width or "native", args.fps))
+    print("   video    : %s%s" % (VIDEO["label"], ", %.1f ms/frame (720p test)" % VIDEO["ms"] if "ms" in VIDEO else ""))
+    print("   capture  : %s" % ("DXGI (GPU) when available, else GDI" if DXGI_WANTED
+                               else "GDI" if IS_WIN else "macOS screen capture"))
     print("   audio    : %s" % (args.audio_source if args.audio else "off"))
     print("   control  : %s" % ("VIEW ONLY" if args.view_only else "mouse + keyboard"))
     print("=" * 60, flush=True)

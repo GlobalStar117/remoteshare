@@ -9,3 +9,5 @@ numpy>=1.24
 sounddevice>=0.4
 # Windows: capture the host's own sound output (WASAPI loopback)
 soundcard>=0.4.4; sys_platform == "win32"
+# Windows: fast screen capture straight from the GPU (DXGI Desktop Duplication)
+dxcam>=0.3; sys_platform == "win32"

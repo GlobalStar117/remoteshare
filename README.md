@@ -236,10 +236,28 @@ force it per browser in Settings → Network route → *Always TCP*.
 | `--audio-source` | auto | `system` (Windows loopback / macOS BlackHole) or `mic` |
 | `--view-only` | off | ignore mouse/keyboard |
 | `--clipboard` / `--no-clipboard` | on | share copied text both ways |
+| `--encoder` | auto | `auto`, `hardware` (any GPU encoder), `software` (x264) or `vp8` (the old encoder) |
+| `--capture` | auto | Windows: `auto` = DXGI with GDI fallback, or `gdi` |
 | `--log FILE` | — | append output to a file |
 
-The video encoder is software (VP8), so very high resolutions cost host CPU.
-Lower `--max-width` or `--fps` if the host struggles.
+## Video pipeline (speed)
+- **Capture (Windows):** DXGI Desktop Duplication, the same method Chrome
+  Remote Desktop uses. The graphics card hands over the screen in a few
+  milliseconds and says when nothing changed, so a still screen costs almost
+  nothing. It falls back to GDI automatically: for "All screens", for a screen
+  on another graphics adapter, or while DXGI is unavailable. macOS uses the
+  system screen capture.
+- **Encoding:** **H.264**, which viewers' browsers decode in hardware. When the
+  host starts, it tests each GPU encoder on that computer: NVIDIA NVENC, Intel
+  Quick Sync, AMD AMF, or Windows Media Foundation (Apple VideoToolbox on a
+  Mac). It uses one only if it returns every frame **immediately**. GPU
+  encoders that hold frames back would add a frame (about 33 ms) of delay, so
+  in that case it uses **x264** on the CPU, tuned for zero latency (about 1–2
+  ms per frame). The window shows the choice, e.g.
+  `video : H.264 on GPU (NVIDIA NVENC)`. Browsers without H.264 automatically
+  get VP8.
+- Settings → **Show connection stats** shows the codec, the encoder and the
+  capture method in use (e.g. `H264 on GPU (NVIDIA NVENC) · DXGI`).
 
 ## Upgrading from the previous version
 Viewer, relay and hosts must all be the new version:
@@ -272,7 +290,6 @@ Viewer, relay and hosts must all be the new version:
 - **Logs:** the window, or `host.log` / `host.err` in background mode.
 
 ## Limits
-- Software video encoding on the host (no VideoToolbox / NVENC).
 - Windows: the lock screen, UAC prompts and Ctrl+Alt+Del can't be captured or
   controlled by a normal app.
 - macOS system sound needs a loopback device (see Audio).
