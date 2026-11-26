@@ -113,6 +113,23 @@ The relay's own page also becomes `https://remote.example.com/`.
 - **Mouse and keyboard** go to the host when the video has focus, including
   shortcuts. Double-click, right-click, drag, and side buttons work, and
   scrolling is smooth with trackpads.
+- **Pointer:** a normal pointer that takes the host's shape (I-beam over text,
+  hand over links, resize arrows), with no lag because it's your own pointer.
+- **Clipboard:** text copied on the host can be pasted on your computer, and
+  ⌘V / Ctrl+V pastes your computer's clipboard on the host. Turn it off in
+  Settings, or on the host with `--no-clipboard`. On a plain-HTTP page the
+  browser sometimes needs one click: a "Copy here" button appears.
+- **Quality (Settings):** *Balanced*, *Sharp text* (up to 2560 px), or *Fast &
+  smooth* (1280 px, for slow networks).
+- **Record (⏺):** records what you see and hear of the host and saves it to
+  your Downloads: MP4 in Chrome, Edge and Safari, WebM in Firefox. Sound is
+  included unless you untick it.
+  - A red **● REC** timer shows while recording. Click it to stop and save.
+  - Long recordings are saved in 30-minute parts. A reconnect or a screen-size
+    change also starts a new part, so every file plays on its own.
+  - The browser warns you before closing the tab mid-recording.
+  - The host's log notes when a viewer starts or stops recording.
+  - The same panel has **Save a screenshot** (PNG).
 - **⌘ ↔ Ctrl:** when the two computers run different systems, the viewer swaps
   ⌘ and Ctrl by default, so ⌘C on a Mac copies on Windows and Ctrl+C on Windows
   copies on a Mac. Toggle it in Settings.
@@ -130,13 +147,31 @@ The relay's own page also becomes `https://remote.example.com/`.
   shows muted, click the page or the icon.
 - Keys never stay stuck: switching away from the tab releases everything held,
   and so does a dropped connection.
+- While someone is connected, the host doesn't go to sleep or turn its display
+  off. That also stops Windows locking itself for being idle.
+- If the picture can't be shown, a yellow banner says why: host locked, display
+  asleep, or no video getting through this network.
 
 ## Audio
 
 Audio streams with video by default (`--no-audio` turns it off).
 
-- **Windows:** sends **what the computer is playing** (system sound, via WASAPI
-  loopback). No extra software needed. `--audio-source mic` sends the
+**Choosing what you hear:** click the 🔊 button in the viewer to open the Sound
+panel. It lists the host's devices:
+- **Speakers** (Windows): what each output plays, e.g. the speakers or a USB
+  headset.
+- **Microphones & inputs**: every mic, webcam mic or line-in.
+- **System sound devices** (macOS): loopback inputs such as BlackHole.
+- **No sound**: nothing is captured, so the host's mic is off.
+
+Switching is instant and needs no reconnect. Each viewer picks its own source,
+and the browser remembers the choice for that host. The panel also has local
+mute and volume. While a mic is in use, the host shows its usual mic-in-use
+indicator (the orange dot on macOS, the microphone icon in the Windows taskbar).
+
+What a new viewer hears first:
+- **Windows:** **what the computer is playing** (system sound, via WASAPI
+  loopback). No extra software needed. `--audio-source mic` starts with the
   microphone instead.
 - **macOS:** macOS can't capture system sound directly. By default it sends the
   **default input** (the mic). To send system sound:
@@ -158,6 +193,13 @@ python relay.py --turn turn:<public-ip>:3478 --turn-secret SECRET
 ```
 `--stun none` advertises no STUN server, which is fine on a LAN.
 
+**TCP fallback.** Some networks (VPNs, hotspots, offices, some routers) let the
+connection set up but drop or throttle the UDP video, which shows up as
+"Connected" with a black picture. The viewer notices when no picture arrives
+and reconnects **over TCP through the same TURN server**. For that, the TURN
+server's TCP port (3478) must be open, which coturn does by default. You can
+force it per browser in Settings → Network route → *Always TCP*.
+
 ## Host options
 
 | Flag | Default | Effect |
@@ -172,6 +214,7 @@ python relay.py --turn turn:<public-ip>:3478 --turn-secret SECRET
 | `--audio` / `--no-audio` | on | stream sound |
 | `--audio-source` | auto | `system` (Windows loopback / macOS BlackHole) or `mic` |
 | `--view-only` | off | ignore mouse/keyboard |
+| `--clipboard` / `--no-clipboard` | on | share copied text both ways |
 | `--log FILE` | — | append output to a file |
 
 The video encoder is software (VP8), so very high resolutions cost host CPU.
@@ -184,8 +227,22 @@ Viewer, relay and hosts must all be the new version:
    new password.
 
 ## Troubleshooting
-- **Black or frozen picture (macOS):** Screen Recording isn't granted to the
-  app running the host. Grant it, then quit and reopen that app.
+- **Black picture on one viewing computer but not another:** that computer's
+  network is dropping the video. The viewer retries over TCP by itself (see
+  *TCP fallback*). You can also choose Settings → Network route → *Always TCP*
+  there.
+- **Black picture everywhere (Windows host):** the banner tells you which case
+  it is.
+  - The PC is locked or at the sign-in screen: unlock it.
+  - Its display is asleep: connecting wakes it.
+  - You set the PC up over **Remote Desktop** and closed that window: Windows
+    stops drawing the desktop when an RDP session disconnects. Sign in at the PC
+    once. Or, instead of closing RDP, run this in an **administrator** Command
+    Prompt inside the RDP session, which hands the session back to the PC's
+    screen:
+    `for /f "skip=1 tokens=3" %s in ('query user %USERNAME%') do tscon %s /dest:console`
+- **Black or frozen picture (macOS host):** Screen Recording isn't granted to
+  the app running the host. Grant it, then quit and reopen that app.
 - **Mouse/keys do nothing (macOS):** Accessibility isn't granted. Same fix.
 - **"Another RemoteShare host is already running":** the background host is
   running. Stop it first, or just use it.

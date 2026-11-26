@@ -20,6 +20,7 @@ Requires Python 3.10+.
 """
 import argparse
 import asyncio
+import base64
 import collections
 import concurrent.futures
 import fractions
@@ -75,6 +76,7 @@ import numpy as np
 import mss
 import aiohttp
 from av import VideoFrame, AudioFrame
+from av.video.frame import PictureType
 from aiortc import (RTCPeerConnection, RTCSessionDescription, RTCConfiguration,
                     RTCIceServer, MediaStreamTrack)
 from aiortc.mediastreams import MediaStreamError, VIDEO_TIME_BASE, VIDEO_CLOCK_RATE
@@ -462,130 +464,296 @@ def resolve_monitor(index, monitors):
     return 1 if len(monitors) > 1 else 0
 
 
+QUALITY = {               # viewer-selectable: (max width, fps); None = host flags
+    "balanced": None,
+    "sharp": (2560, 24),
+    "fast": (1280, 30),
+}
+IDLE_FPS = 6              # capture rate while nothing on screen changes
+
+
 class ScreenTrack(MediaStreamTrack):
-    """Captures one monitor on a dedicated thread at a steady frame rate.
+    """Captures one monitor on its own thread and always hands the encoder the
+    NEWEST frame (no queue, so no added latency). Unchanged frames are skipped
+    and capture slows to IDLE_FPS while the screen is still; any change or
+    viewer input brings it straight back to full speed.
 
     `geom` is the captured area in the host's input coordinate space (points
-    on macOS, physical pixels on Windows), used to map the viewer's mouse."""
+    on macOS, physical pixels on Windows), used to map the viewer's mouse.
+    `status` is "ok", "black" (frames are all black) or "error" (capture
+    fails: screen locked, secure desktop, display asleep or unplugged)."""
 
     kind = "video"
 
     def __init__(self, monitor, max_width, fps):
         super().__init__()
-        self.max_width = max_width
-        self.fps = max(1, min(int(fps), 60))
+        self.default_q = (max_width, max(1, min(int(fps), 60)))
+        self.max_width, self.fps = self.default_q
         self.monitors = list_monitors()
         self.index = resolve_monitor(monitor, self.monitors)
         self.geom = self.monitors[self.index]
+        self.status, self.detail = "ok", ""
         self._want = self.index
-        self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="capture")
-        self._sct = None
-        self._refreshed = 0.0
-        self._last = None
-        self._err_at = 0.0
+        self._evloop = asyncio.get_running_loop()
+        self._new = asyncio.Event()
+        self._frame = None
         self._t0 = None
-        self._next = 0.0
+        self._halt = threading.Event()
+        self._thread = None
+        self._busy_until = 0.0
 
     def select(self, index):
-        self._want = index
+        self._want = int(index)
+        self.kick()
 
-    def _refresh(self):
-        if self._sct is not None:
-            self._sct.close()
-        self._sct = MSS()               # fresh instance = fresh monitor layout
-        self.monitors = [dict(m) for m in self._sct.monitors]
-        if not 0 <= self._want < len(self.monitors):
-            self._want = resolve_monitor(None, self.monitors)
-        self.index = self._want
-        self.geom = self.monitors[self.index]
-        self._refreshed = time.monotonic()
+    def set_quality(self, preset):
+        q = QUALITY.get(preset)
+        self.max_width, self.fps = q if q else self.default_q
+        self.kick()
 
-    def _grab(self):
+    def kick(self):
+        """Viewer input usually changes the screen: capture at full rate now."""
+        self._busy_until = time.monotonic() + 2.0
+
+    def _publish(self, frame):
+        self._frame = frame
+        self._new.set()
+
+    def _convert(self, shot):
+        img = np.frombuffer(shot.raw, np.uint8).reshape(shot.height, shot.width, 4)
+        black = int(img[::29, ::29, :3].max()) < 8
+        vf = VideoFrame.from_ndarray(img, format="bgra")
+        tw = shot.width
+        if self.max_width and tw > self.max_width:
+            tw = self.max_width
+        tw -= tw % 2
+        th = max(2, round(shot.height * tw / shot.width) // 2 * 2)
+        if (tw, th) != (shot.width, shot.height):
+            vf = vf.reformat(width=tw, height=th, format="yuv420p", interpolation="AREA")
+        else:
+            vf = vf.reformat(format="yuv420p")
+        return vf, black
+
+    def _post(self, fn, *args):
         try:
-            if (self._sct is None or self._want != self.index
-                    or time.monotonic() - self._refreshed > 3):
-                self._refresh()
-            shot = self._sct.grab(self.geom)
-            img = np.frombuffer(shot.raw, np.uint8).reshape(shot.height, shot.width, 4)
-            vf = VideoFrame.from_ndarray(img, format="bgra")
-            tw = shot.width
-            if self.max_width and tw > self.max_width:
-                tw = self.max_width
-            tw -= tw % 2
-            th = max(2, round(shot.height * tw / shot.width) // 2 * 2)
-            if (tw, th) != (shot.width, shot.height):
-                vf = vf.reformat(width=tw, height=th, format="yuv420p", interpolation="AREA")
-            else:
-                vf = vf.reformat(format="yuv420p")
-            self._last = vf
-            return vf
-        except Exception as e:  # noqa: BLE001  (screen locked, display unplugged...)
-            if time.monotonic() - self._err_at > 10:
-                log("capture error (%s: %s); retrying" % (e.__class__.__name__, e))
-                self._err_at = time.monotonic()
+            self._evloop.call_soon_threadsafe(fn, *args)
+            return True
+        except RuntimeError:                        # event loop closed: we're done
+            return False
+
+    def _run(self):
+        sct, refreshed, prev, area = None, 0.0, None, None
+        last_pub = last_change = err_at = 0.0
+        black_since, size = None, None
+        nxt = time.monotonic()
+        while not self._halt.is_set():
+            now = time.monotonic()
             try:
-                if self._sct is not None:
-                    self._sct.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._sct = None
-            if self._last is not None:
-                return self._last
-            return VideoFrame.from_ndarray(np.zeros((360, 640, 3), np.uint8), format="rgb24")
+                if sct is None or self._want != self.index or now - refreshed > 3:
+                    if sct is not None:
+                        sct.close()
+                    sct = MSS()                     # fresh instance = fresh monitor layout
+                    self.monitors = [dict(m) for m in sct.monitors]
+                    if not 0 <= self._want < len(self.monitors):
+                        self._want = resolve_monitor(None, self.monitors)
+                    self.index = self._want
+                    self.geom = self.monitors[self.index]
+                    refreshed = now
+                    g = self.geom
+                    if (self.index, g["left"], g["top"], g["width"], g["height"]) != area:
+                        area, prev = (self.index, g["left"], g["top"], g["width"], g["height"]), None
+                shot = sct.grab(self.geom)
+                raw = shot.raw
+                if prev is None or raw != prev or (self.max_width, self.fps) != size:
+                    prev, size, last_change = raw, (self.max_width, self.fps), now
+                    frame, black = self._convert(shot)
+                    if not self._post(self._publish, frame):
+                        break
+                    last_pub = now
+                    if black:
+                        black_since = black_since or now
+                    else:
+                        black_since = None
+                elif now - last_pub > 1.0:          # keep-alive while nothing changes
+                    if not self._post(self._new.set):
+                        break
+                    last_pub = now
+                if black_since and now - black_since > 3:
+                    self.status, self.detail = "black", ""
+                else:
+                    self.status, self.detail = "ok", ""
+            except Exception as e:  # noqa: BLE001  (screen locked, display asleep...)
+                self.status, self.detail = "error", "%s: %s" % (e.__class__.__name__, e)
+                if now - err_at > 10:
+                    log("capture error (%s); retrying" % self.detail)
+                    err_at = now
+                try:
+                    if sct is not None:
+                        sct.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                sct, prev, area = None, None, None
+                if self._frame is None:             # something to show meanwhile
+                    blank = VideoFrame.from_ndarray(np.zeros((360, 640, 3), np.uint8), format="rgb24")
+                    if not self._post(self._publish, blank):
+                        break
+                elif now - last_pub > 1.0:
+                    if not self._post(self._new.set):
+                        break
+                    last_pub = now
+                self._halt.wait(0.5)
+                continue
+            fast = now < self._busy_until or now - last_change < 1.0
+            nxt += 1.0 / (self.fps if fast else IDLE_FPS)
+            delay = nxt - time.monotonic()
+            if delay < -0.1:
+                nxt = time.monotonic()               # fell behind: don't burst
+            elif delay > 0:
+                self._halt.wait(delay)
+        if sct is not None:
+            sct.close()
 
     async def recv(self):
         if self.readyState != "live":
             raise MediaStreamError
-        now = time.monotonic()
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="capture", daemon=True)
+            self._thread.start()
+        await self._new.wait()
+        self._new.clear()
+        if self.readyState != "live":
+            raise MediaStreamError
+        frame = self._frame
         if self._t0 is None:
-            self._t0 = self._next = now
-        else:
-            self._next += 1.0 / self.fps
-            delay = self._next - now
-            if delay > 0:
-                await asyncio.sleep(delay)
-            elif delay < -0.25:          # fell behind: don't burst to catch up
-                self._next = now
-        frame = await asyncio.get_running_loop().run_in_executor(self._pool, self._grab)
+            self._t0 = time.monotonic()
         frame.pts = int((time.monotonic() - self._t0) * VIDEO_CLOCK_RATE)
         frame.time_base = VIDEO_TIME_BASE
+        frame.pict_type = PictureType.NONE   # a forced keyframe must not stick to a re-sent frame
         return frame
 
     def stop(self):
         super().stop()
-
-        def close():
-            if self._sct is not None:
-                self._sct.close()
-                self._sct = None
-        try:
-            self._pool.submit(close)
-            self._pool.shutdown(wait=False)
-        except RuntimeError:
-            pass
+        self._halt.set()
+        self._new.set()
 
 
 # ---- audio -----------------------------------------------------------------
 RATE, BLOCK = 48000, 960            # 20 ms stereo s16 frames for Opus
 SILENCE = np.zeros((BLOCK, 2), np.int16)
+# Input devices that actually carry the computer's own sound output.
+LOOPBACK_WORDS = ("blackhole", "loopback", "soundflower", "vb-cable", "cable output",
+                  "stereo mix", "what u hear", "monitor of")
+
+
+def _use_wasapi():
+    """Windows: `soundcard` (WASAPI), which can also record what each speaker
+    plays. Elsewhere: sounddevice (PortAudio) input devices."""
+    if not IS_WIN:
+        return False
+    try:
+        import importlib.util
+        return importlib.util.find_spec("soundcard") is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class AudioSources:
+    """The host's sound sources, for the viewer to choose from:
+      out:<id>    what a speaker / headphone output is playing (Windows)
+      in:<id>     a microphone or other input (Windows)
+      in:name:<n> an input device by name (macOS: mics, BlackHole...)
+      in:default / out:default follow the system default; "off" = no sound.
+    Each source in use has one AudioHub shared by everyone listening to it."""
+
+    def __init__(self, args):
+        self.args = args
+        self.hubs = {}
+        self.items = []
+        self.listed_at = 0.0
+        # one long-lived thread for listing devices (also soundcard's COM home)
+        self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="audio-devices")
+
+    def _list_sync(self):
+        items = []
+        if _use_wasapi():
+            import soundcard as sc
+            warnings.filterwarnings("ignore", message=".*discontinuity.*")
+            items.append({"id": "out:default", "name": "Default speakers", "kind": "output", "default": True})
+            for s in sc.all_speakers():
+                items.append({"id": "out:" + s.id, "name": s.name, "kind": "output"})
+            items.append({"id": "in:default", "name": "Default microphone", "kind": "input", "default": True})
+            for m in sc.all_microphones():
+                items.append({"id": "in:" + m.id, "name": m.name, "kind": "input"})
+        else:
+            import sounddevice as sd
+            items.append({"id": "in:default", "name": "Default input", "kind": "input", "default": True})
+            for d in sd.query_devices():
+                if d["max_input_channels"] > 0:
+                    name = str(d["name"])
+                    loop = any(w in name.lower() for w in LOOPBACK_WORDS)
+                    items.append({"id": "in:name:" + name, "name": name,
+                                  "kind": "loopback" if loop else "input"})
+        return items
+
+    async def refresh(self, max_age=5.0):
+        if self.items and time.monotonic() - self.listed_at < max_age:
+            return self.items
+        try:
+            self.items = await asyncio.get_running_loop().run_in_executor(self._pool, self._list_sync)
+            self.listed_at = time.monotonic()
+        except Exception as e:  # noqa: BLE001
+            log("couldn't list sound devices:", e)
+        return self.items
+
+    def known(self, sid):
+        return sid == "off" or any(it["id"] == sid for it in self.items)
+
+    def name(self, sid):
+        for it in self.items:
+            if it["id"] == sid:
+                return it["name"]
+        return sid
+
+    def default_id(self):
+        """The source a new viewer hears first (from --audio-source / --audio-device)."""
+        a = self.args
+        if a.audio_device is not None:
+            dev = a.audio_device
+            if isinstance(dev, int):
+                try:
+                    import sounddevice as sd
+                    dev = sd.query_devices(dev)["name"]
+                except Exception:  # noqa: BLE001
+                    pass
+            return "in:name:%s" % dev
+        src = a.audio_source
+        if src == "auto":
+            src = "system" if IS_WIN else "mic"
+        if src == "system":
+            if _use_wasapi():
+                return "out:default"
+            for it in self.items:
+                if it["kind"] == "loopback":
+                    return it["id"]
+            log("no system-sound device (macOS: install BlackHole, see README); using the default input")
+        return "in:default"
+
+    def hub(self, sid):
+        h = self.hubs.get(sid)
+        if h is None:
+            h = self.hubs[sid] = AudioHub(sid)
+        return h
 
 
 class AudioHub:
-    """One shared capture feeding every connected viewer. Starts with the
-    first viewer, stops (mic light off) when the last one leaves.
+    """One capture of one source, feeding every viewer listening to it. Starts
+    with the first listener, stops (mic light off) when the last one leaves."""
 
-    source: 'system' = what the host is playing (Windows loopback),
-            'mic'    = default/selected input device (macOS: pick BlackHole
-                       here to send system sound), 'auto' = system on Windows,
-                       mic elsewhere."""
-
-    def __init__(self, source, device):
-        self.source, self.device = source, device
+    def __init__(self, sid):
+        self.sid = sid
         self.subs = set()
         self.lock = threading.Lock()
-        self.active = None
         self._stream = None
-        self._thread = None
         self._stop = None
         self._buf = np.zeros((0, 2), np.int16)
 
@@ -599,6 +767,8 @@ class AudioHub:
 
     def unsubscribe(self, q):
         with self.lock:
+            if q not in self.subs:
+                return
             self.subs.discard(q)
             if not self.subs:
                 self._halt()
@@ -619,32 +789,15 @@ class AudioHub:
 
     def _start(self):
         self._buf = np.zeros((0, 2), np.int16)
-        src = self.source
-        if src == "auto":
-            src = "system" if IS_WIN else "mic"
-        if src == "system" and IS_WIN:
-            try:
-                self._start_loopback()
-                self.active = "system sound"
-                return
-            except Exception as e:  # noqa: BLE001
-                log("system sound unavailable (%s); using the microphone" % e)
-        device = self.device
-        if src == "system" and IS_MAC and device is None:
-            device = self._find_input("BlackHole")
-            if device is None:
-                log("no BlackHole device found (see README > Audio); using the default input")
-        self._start_mic(device)
+        sid = self.sid
+        if _use_wasapi():
+            self._start_wasapi()
+        elif sid.startswith("out:"):
+            raise RuntimeError("capturing a speaker needs Windows (macOS: use BlackHole)")
+        else:
+            self._start_sd(sid[len("in:name:"):] if sid.startswith("in:name:") else None)
 
-    @staticmethod
-    def _find_input(word):
-        import sounddevice as sd
-        for i, d in enumerate(sd.query_devices()):
-            if d["max_input_channels"] > 0 and word.lower() in d["name"].lower():
-                return i
-        return None
-
-    def _start_mic(self, device):
+    def _start_sd(self, device):
         import sounddevice as sd
         import av
         info = sd.query_devices(device, "input")
@@ -666,10 +819,36 @@ class AudioHub:
                                       blocksize=max(1, rate // 100), device=device,
                                       callback=callback)
         self._stream.start()
-        self.active = "input: %s" % info["name"]
+        log("sound: capturing \"%s\"" % info["name"])
 
-    def _start_loopback(self):
+    def _start_wasapi(self):
+        sid = self.sid
         stop, ready, err = threading.Event(), threading.Event(), []
+
+        def resolve(sc):
+            """-> (device to record, its id, label)"""
+            if sid == "out:default":
+                spk = sc.default_speaker()
+                # exact id: a same-named microphone (headsets) must not win
+                return sc.get_microphone(id=spk.id, include_loopback=True), spk.id, spk.name
+            if sid.startswith("out:"):
+                spk_id = sid[4:]
+                label = next((s.name for s in sc.all_speakers() if s.id == spk_id), spk_id)
+                return sc.get_microphone(id=spk_id, include_loopback=True), spk_id, label
+            if sid == "in:default":
+                m = sc.default_microphone()
+            elif sid.startswith("in:name:"):
+                m = sc.get_microphone(id=sid[8:])
+            else:
+                m = sc.get_microphone(id=sid[3:])
+            return m, m.id, m.name
+
+        def default_now(sc):
+            if sid == "out:default":
+                return sc.default_speaker().id
+            if sid == "in:default":
+                return sc.default_microphone().id
+            return None
 
         def run():
             import ctypes
@@ -685,17 +864,20 @@ class AudioHub:
             warnings.filterwarnings("ignore", message=".*discontinuity.*")
             # Later capture threads need COM too (S_OK or S_FALSE both count).
             com = ctypes.windll.ole32.CoInitializeEx(None, 0) in (0, 1)
+            follow = sid in ("out:default", "in:default")
             try:
                 while not stop.is_set():
                     try:
-                        spk = sc.default_speaker()
-                        # exact id: a same-named mic (headsets) must not win
-                        mic = sc.get_microphone(id=spk.id, include_loopback=True)
-                        with mic.recorder(samplerate=RATE, channels=2) as rec:
-                            if not ready.is_set():
-                                ready.set()
-                            else:
-                                log("system sound: now capturing \"%s\"" % spk.name)
+                        dev, ident, label = resolve(sc)
+                        ch = 2
+                        if sid.startswith("in:"):
+                            try:
+                                ch = max(1, min(2, int(dev.channels)))
+                            except Exception:  # noqa: BLE001
+                                ch = 2
+                        with dev.recorder(samplerate=RATE, channels=ch) as rec:
+                            log("sound: capturing \"%s\"" % label)
+                            ready.set()
                             checked = time.monotonic()
                             while not stop.is_set():
                                 data = rec.record(numframes=BLOCK)
@@ -705,28 +887,28 @@ class AudioHub:
                                 if pcm.shape[1] == 1:
                                     pcm = np.repeat(pcm, 2, axis=1)
                                 self._emit(pcm[:, :2])
-                                if time.monotonic() - checked > 2:   # follow output changes
+                                if follow and time.monotonic() - checked > 2:   # default changed?
                                     checked = time.monotonic()
-                                    if sc.default_speaker().id != spk.id:
+                                    if default_now(sc) != ident:
                                         break
                     except Exception as e:  # noqa: BLE001  (device unplugged...)
                         if not ready.is_set():
                             err.append(e)
                             ready.set()
                             return
-                        log("system sound capture interrupted (%s); retrying" % e)
+                        log("sound capture interrupted (%s); retrying" % e)
                         stop.wait(1.0)
             finally:
                 if com:
                     ctypes.windll.ole32.CoUninitialize()
 
         self._stop = stop
-        self._thread = threading.Thread(target=run, name="loopback", daemon=True)
-        self._thread.start()
+        threading.Thread(target=run, name="sound", daemon=True).start()
         ready.wait(8)
         if err or not ready.is_set():
             stop.set()
-            raise err[0] if err else RuntimeError("loopback start timed out")
+            self._stop = None
+            raise err[0] if err else RuntimeError("sound device didn't start")
 
     def _halt(self):
         if self._stream is not None:
@@ -739,19 +921,49 @@ class AudioHub:
         if self._stop is not None:
             self._stop.set()
             self._stop = None
-        self._thread = None
 
 
 class AudioTrack(MediaStreamTrack):
+    """One viewer's sound. The viewer can switch the source at any time; the
+    WebRTC track stays the same, so no reconnect is needed."""
+
     kind = "audio"
 
-    def __init__(self, hub):
+    def __init__(self, sources):
         super().__init__()
-        self.hub = hub
-        self.q = hub.subscribe()
+        self.sources = sources
+        self.sid = None
+        self.hub = None
+        self.q = queue.Queue()
+        self.error = None
+        self._switching = asyncio.Lock()     # NB: pyee already uses self._lock
         self._t0 = None
         self._ts = 0
         self._primed = False
+
+    async def switch(self, sid):
+        """Listen to another source ("off" = silence). Returns an error text or None."""
+        loop = asyncio.get_running_loop()
+        async with self._switching:
+            if sid == self.sid and (self.hub is not None or sid == "off"):
+                return None
+            hub, q = None, queue.Queue()
+            if sid != "off":
+                hub = self.sources.hub(sid)
+                try:
+                    q = await loop.run_in_executor(None, hub.subscribe)
+                except Exception as e:  # noqa: BLE001
+                    self.error = str(e) or e.__class__.__name__
+                    log("sound source \"%s\" failed: %s" % (self.sources.name(sid), self.error))
+                    return self.error
+            old_hub, old_q = self.hub, self.q
+            self.hub, self.q, self.sid, self.error, self._primed = hub, q, sid, None, False
+            if old_hub is not None:
+                await loop.run_in_executor(None, old_hub.unsubscribe, old_q)
+            if self.readyState != "live" and hub is not None:     # stopped meanwhile
+                self.hub = None
+                await loop.run_in_executor(None, hub.unsubscribe, q)
+            return None
 
     async def recv(self):
         if self.readyState != "live":
@@ -766,18 +978,19 @@ class AudioTrack(MediaStreamTrack):
                 await asyncio.sleep(wait)
             elif wait < -0.2:
                 self._t0 = now - self._ts / RATE
+        q = self.q
         # small jitter buffer: start once 2 blocks are queued, cap at ~100 ms
-        if not self._primed and self.q.qsize() >= 2:
+        if not self._primed and q.qsize() >= 2:
             self._primed = True
-        while self.q.qsize() > 5:
+        while q.qsize() > 5:
             try:
-                self.q.get_nowait()
+                q.get_nowait()
             except queue.Empty:
                 break
         block = SILENCE
         if self._primed:
             try:
-                block = self.q.get_nowait()
+                block = q.get_nowait()
             except queue.Empty:
                 self._primed = False
         frame = AudioFrame.from_ndarray(block.reshape(1, -1), format="s16", layout="stereo")
@@ -787,9 +1000,330 @@ class AudioTrack(MediaStreamTrack):
         return frame
 
     def stop(self):
-        if self.readyState == "live":
-            self.hub.unsubscribe(self.q)
         super().stop()
+        hub, q, self.hub = self.hub, self.q, None
+        if hub is not None:
+            hub.unsubscribe(q)
+
+
+# ---- pointer shape, clipboard, lock state, keep-awake ----------------------
+def _b64(data):
+    return base64.b64encode(bytes(data)).decode("ascii")
+
+
+class CursorWatcher:
+    """Reports the host's pointer shape (arrow, I-beam, hand, resize...) so the
+    viewer's own lag-free mouse pointer can take the same shape."""
+
+    WIN_CSS = {32512: "default", 32513: "text", 32514: "wait", 32515: "crosshair",
+               32516: "default", 32642: "nwse-resize", 32643: "nesw-resize",
+               32644: "ew-resize", 32645: "ns-resize", 32646: "move",
+               32648: "not-allowed", 32649: "pointer", 32650: "progress", 32651: "help"}
+
+    def __init__(self):
+        self.msg = {"t": "cursor", "css": "default"}
+        self._sig = None
+        self._impl = None
+        try:
+            if IS_MAC:
+                import AppKit
+                self._ak = AppKit
+                self._impl = self._mac
+            elif IS_WIN:
+                self._win_setup()
+                self._impl = self._win
+        except Exception as e:  # noqa: BLE001
+            log("pointer shape sync unavailable:", e)
+
+    def poll(self):
+        """New message when the shape changed, else None."""
+        if self._impl is None:
+            return None
+        try:
+            msg = self._impl()
+        except Exception:  # noqa: BLE001
+            return None
+        if msg is not None:
+            self.msg = msg
+        return msg
+
+    # macOS: the real cursor image, so custom app cursors work too
+    def _render(self, img, w, h):
+        ak = self._ak
+        rep = ak.NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+            None, w, h, 8, 4, True, False, ak.NSDeviceRGBColorSpace, 0, 0)
+        ctx = ak.NSGraphicsContext.graphicsContextWithBitmapImageRep_(rep)
+        ak.NSGraphicsContext.saveGraphicsState()
+        try:
+            ak.NSGraphicsContext.setCurrentContext_(ctx)
+            img.drawInRect_fromRect_operation_fraction_(
+                ak.NSMakeRect(0, 0, w, h), ak.NSZeroRect, ak.NSCompositingOperationCopy, 1.0)
+            ctx.flushGraphics()
+        finally:
+            ak.NSGraphicsContext.restoreGraphicsState()
+        return rep
+
+    def _mac(self):
+        ak = self._ak
+        cur = ak.NSCursor.currentSystemCursor()
+        if cur is None:
+            return None
+        img, hs = cur.image(), cur.hotSpot()
+        sz = img.size()
+        w, h = max(1, int(round(sz.width))), max(1, int(round(sz.height)))
+        small = self._render(img, w, h)
+        sig = (hs.x, hs.y, w, h, hashlib.sha1(bytes(small.TIFFRepresentation())).digest())
+        if sig == self._sig:
+            return None
+        self._sig = sig
+        png = ak.NSBitmapImageFileTypePNG
+        big = self._render(img, w * 2, h * 2)
+        return {"t": "cursor", "hx": int(round(hs.x)), "hy": int(round(hs.y)),
+                "png": _b64(small.representationUsingType_properties_(png, {})),
+                "png2": _b64(big.representationUsingType_properties_(png, {}))}
+
+    # Windows: map the standard system cursors to CSS cursor names
+    def _win_setup(self):
+        import ctypes
+        from ctypes import wintypes
+
+        class CURSORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                        ("hCursor", wintypes.HANDLE), ("ptScreenPos", wintypes.POINT)]
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+        u32.GetCursorInfo.restype = wintypes.BOOL
+        u32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+        u32.LoadCursorW.restype = wintypes.HANDLE
+        self._ct, self._CI, self._u32 = ctypes, CURSORINFO, u32
+        self._handles = {}
+        for idc, css in self.WIN_CSS.items():
+            h = u32.LoadCursorW(None, ctypes.c_void_p(idc))   # shared system cursors
+            if h:
+                self._handles[h] = css
+
+    def _win(self):
+        ci = self._CI()
+        ci.cbSize = self._ct.sizeof(ci)
+        if not self._u32.GetCursorInfo(self._ct.byref(ci)):
+            return None
+        css = self._handles.get(ci.hCursor, "default") if ci.hCursor else "default"
+        if css == self._sig:
+            return None
+        self._sig = css
+        return {"t": "cursor", "css": css}
+
+
+class Clipboard:
+    """The host's text clipboard: polled for changes, set from the viewer."""
+
+    def __init__(self):
+        self.available = False
+        self.last_seq = None
+        self.from_viewer = None
+        try:
+            if IS_MAC:
+                import AppKit
+                self._pb = AppKit.NSPasteboard.generalPasteboard()
+                self._type = AppKit.NSPasteboardTypeString
+                self.available = True
+            elif IS_WIN:
+                self._win_setup()
+                self.available = True
+        except Exception as e:  # noqa: BLE001
+            log("clipboard sync unavailable:", e)
+
+    def _win_setup(self):
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        u32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+        u32.OpenClipboard.argtypes = [wintypes.HWND]
+        u32.OpenClipboard.restype = wintypes.BOOL
+        u32.CloseClipboard.restype = wintypes.BOOL
+        u32.EmptyClipboard.restype = wintypes.BOOL
+        u32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+        u32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+        u32.GetClipboardData.argtypes = [wintypes.UINT]
+        u32.GetClipboardData.restype = wintypes.HANDLE
+        u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        u32.SetClipboardData.restype = wintypes.HANDLE
+        k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k32.GlobalAlloc.restype = wintypes.HGLOBAL
+        k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalUnlock.restype = wintypes.BOOL
+        k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalFree.restype = wintypes.HGLOBAL
+        k32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalSize.restype = ctypes.c_size_t
+        u32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+        u32.CreateWindowExW.restype = wintypes.HWND
+        u32.DestroyWindow.argtypes = [wintypes.HWND]
+        u32.DestroyWindow.restype = wintypes.BOOL
+        self._ct, self._u32, self._k32 = ctypes, u32, k32
+
+    def _win_open(self, hwnd=None):
+        for _ in range(10):                   # another app may hold it briefly
+            if self._u32.OpenClipboard(hwnd):
+                return True
+            time.sleep(0.01)
+        return False
+
+    def seq(self):
+        return self._pb.changeCount() if IS_MAC else self._u32.GetClipboardSequenceNumber()
+
+    def get(self):
+        if IS_MAC:
+            s = self._pb.stringForType_(self._type)
+            return str(s) if s is not None else None
+        CF_UNICODETEXT = 13
+        if not self._u32.IsClipboardFormatAvailable(CF_UNICODETEXT) or not self._win_open():
+            return None
+        try:
+            h = self._u32.GetClipboardData(CF_UNICODETEXT)
+            if not h:
+                return None
+            p = self._k32.GlobalLock(h)
+            if not p:
+                return None
+            try:
+                n = self._k32.GlobalSize(h) // 2
+                s = self._ct.wstring_at(p, n).split("\x00", 1)[0]
+            finally:
+                self._k32.GlobalUnlock(h)
+            return s.replace("\r\n", "\n")
+        finally:
+            self._u32.CloseClipboard()
+
+    def set(self, text):
+        self.from_viewer = text
+        if IS_MAC:
+            self._pb.clearContents()
+            self._pb.setString_forType_(text, self._type)
+            return
+        data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\x00\x00"
+        h = self._k32.GlobalAlloc(0x0002, len(data))          # GMEM_MOVEABLE
+        if not h:
+            return
+        p = self._k32.GlobalLock(h)
+        if not p:
+            self._k32.GlobalFree(h)
+            return
+        self._ct.memmove(p, data, len(data))
+        self._k32.GlobalUnlock(h)
+        # Writing needs a window as clipboard owner (with NULL, EmptyClipboard
+        # leaves no owner and SetClipboardData may fail): a throwaway one.
+        hwnd = self._u32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
+        try:
+            if not self._win_open(hwnd):
+                self._k32.GlobalFree(h)
+                return
+            try:
+                self._u32.EmptyClipboard()
+                if not self._u32.SetClipboardData(13, h):    # on success Windows owns h
+                    self._k32.GlobalFree(h)
+            finally:
+                self._u32.CloseClipboard()
+        finally:
+            if hwnd:
+                self._u32.DestroyWindow(hwnd)
+
+    def poll(self):
+        """Text newly copied on the host (not echoes of the viewer's), else None."""
+        if not self.available:
+            return None
+        try:
+            s = self.seq()
+            if s == self.last_seq:
+                return None
+            first, self.last_seq = self.last_seq is None, s
+            if first:
+                return None        # only changes made during the session are shared
+            text = self.get()
+        except Exception:  # noqa: BLE001
+            return None
+        if not text or text == self.from_viewer:
+            return None
+        return text[:200000]
+
+
+def screen_locked():
+    """True / False, or None when unknown."""
+    try:
+        if IS_MAC:
+            import Quartz
+            d = Quartz.CGSessionCopyCurrentDictionary()
+            return bool(d and d.get("CGSSessionScreenIsLocked"))
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            u32.OpenInputDesktop.restype = wintypes.HANDLE
+            u32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                      wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+            u32.CloseDesktop.argtypes = [wintypes.HANDLE]
+            h = u32.OpenInputDesktop(0, False, 0x0001)          # DESKTOP_READOBJECTS
+            if not h:
+                return None                 # usually the secure desktop; caller decides
+            try:
+                buf = ctypes.create_unicode_buffer(256)
+                need = wintypes.DWORD(0)
+                if not u32.GetUserObjectInformationW(h, 2, buf, ctypes.sizeof(buf), ctypes.byref(need)):
+                    return None
+                return buf.value.lower() != "default"           # "Winlogon" = lock/UAC
+            finally:
+                u32.CloseDesktop(h)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+class KeepAwake:
+    """While someone is connected: no system sleep, no display sleep (so no
+    idle lock either); wake the display when a viewer arrives."""
+
+    def __init__(self):
+        self.on = False
+        self._proc = None
+
+    def set(self, on):
+        if on == self.on:
+            return
+        self.on = on
+        try:
+            if IS_WIN:
+                import ctypes
+                ES_CONTINUOUS, ES_SYSTEM, ES_DISPLAY = 0x80000000, 0x1, 0x2
+                ctypes.windll.kernel32.SetThreadExecutionState(
+                    ES_CONTINUOUS | ES_SYSTEM | ES_DISPLAY if on else ES_CONTINUOUS)
+            elif IS_MAC:
+                if on:
+                    self._proc = subprocess.Popen(["caffeinate", "-d", "-i", "-w", str(os.getpid())],
+                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif self._proc is not None:
+                    self._proc.terminate()
+                    self._proc = None
+        except Exception as e:  # noqa: BLE001
+            log("keep-awake unavailable:", e)
+
+    @staticmethod
+    def wake_display():
+        try:
+            if IS_MAC:
+                subprocess.Popen(["caffeinate", "-u", "-t", "2"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif IS_WIN:
+                import ctypes
+                ctypes.windll.kernel32.SetThreadExecutionState(0x2)   # ES_DISPLAY_REQUIRED
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---- one viewer ------------------------------------------------------------
@@ -806,6 +1340,8 @@ class Session:
         self.connected = False
         self.closed = False
         self.last_seen = time.monotonic()
+        self.status_sent = None
+        self.clip_on = True
 
         @self.pc.on("datachannel")
         def on_datachannel(channel):
@@ -821,6 +1357,8 @@ class Session:
             def on_close():
                 asyncio.ensure_future(self.close())
             self.send_hello()
+            self.send(self.host.cursor.msg)
+            self.send_audio()
             asyncio.ensure_future(self.watchdog())
 
         @self.pc.on("connectionstatechange")
@@ -829,6 +1367,7 @@ class Session:
             if st == "connected" and not self.connected:
                 self.connected = True
                 log("viewer %s connected (%d active)" % (self.vid[:6], len(self.host.sessions)))
+                self.host.on_viewer_arrived(self)
             elif st in ("failed", "closed"):
                 await self.close()
 
@@ -836,15 +1375,41 @@ class Session:
         await self.pc.setRemoteDescription(RTCSessionDescription(offer_sdp, "offer"))
         self.video = ScreenTrack(self.args.monitor, self.args.max_width, self.args.fps)
         self.pc.addTrack(self.video)
-        if self.host.audio_hub and "m=audio" in offer_sdp:
-            try:
-                self.audio = AudioTrack(self.host.audio_hub)
-                self.pc.addTrack(self.audio)
-            except Exception as e:  # noqa: BLE001
-                log("audio unavailable, streaming video only:", e)
+        if self.host.sources is not None and "m=audio" in offer_sdp:
+            # Always add the track (silent until a source starts), so the
+            # viewer can switch to a working device if the default one fails.
+            self.audio = AudioTrack(self.host.sources)
+            self.pc.addTrack(self.audio)
+            self.host.spawn(self.start_audio())
         answer = await self.pc.createAnswer()
         await self.pc.setLocalDescription(answer)     # waits for ICE gathering
         return self.pc.localDescription.sdp
+
+    async def start_audio(self):
+        src = self.host.sources
+        await src.refresh()
+        if self.audio is not None and self.audio.sid is None and not self.closed:
+            await self.audio.switch(src.default_id())
+            self.send_audio()
+
+    def send_audio(self):
+        """Which sound sources the host has, and which one this viewer hears."""
+        src, a = self.host.sources, self.audio
+        if src is None or a is None:
+            self.send({"t": "audio", "disabled": True, "sources": [], "current": None})
+            return
+        self.send({"t": "audio", "sources": src.items, "current": a.sid, "error": a.error})
+
+    async def audio_request(self, sid=None):
+        src, a = self.host.sources, self.audio
+        if src is not None and a is not None:
+            await src.refresh(max_age=0)                  # devices may have changed
+            if sid is not None:
+                if src.known(sid):
+                    await a.switch(sid)
+                else:
+                    a.error = "that device is no longer available"
+        self.send_audio()
 
     async def watchdog(self):
         """The viewer pings every 2 s. A closed tab, crashed browser or dead
@@ -871,7 +1436,19 @@ class Session:
         self.send({"t": "hello", "name": self.host.name, "os": OS_NAME,
                    "version": VERSION, "viewOnly": self.input is None,
                    "monitors": mons, "monitor": v.index if v else 1,
-                   "audio": self.host.audio_hub.active if self.host.audio_hub else None})
+                   "audio": self.host.sources is not None,
+                   "clipboard": bool(self.host.clipboard and self.host.clipboard.available)})
+
+    def send_status(self, locked):
+        """Tell the viewer why the picture may be black or frozen."""
+        v = self.video
+        state = v.status if v else "ok"
+        if locked or (locked is None and IS_WIN and state != "ok"):
+            state = "locked"
+        msg = {"t": "status", "state": state, "detail": v.detail if v else "", "os": OS_NAME}
+        if msg != self.status_sent:
+            self.status_sent = msg
+            self.send(msg)
 
     def _point(self, m):
         g = self.video.geom
@@ -893,9 +1470,30 @@ class Session:
             if t == "bye":                        # viewer tab closing
                 asyncio.ensure_future(self.close())
                 return
+            if t == "quality" and self.video is not None:
+                self.video.set_quality(str(m.get("p", "balanced")))
+                return
+            if t == "audiosrc":                   # viewer picks what to listen to
+                self.host.spawn(self.audio_request(str(m.get("id", ""))))
+                return
+            if t == "audiolist":
+                self.host.spawn(self.audio_request())
+                return
+            if t == "rec":                        # transparency: note it in the host's log
+                log("viewer %s %s recording" % (self.vid[:6], "started" if m.get("on") else "stopped"))
+                return
+            if t == "clipsync":                   # viewer turned clipboard sharing on/off
+                self.clip_on = bool(m.get("on", True))
+                return
             inp = self.input
             if inp is None or self.video is None:
                 return
+            if t == "clip":                       # viewer's clipboard -> host clipboard
+                cb = self.host.clipboard
+                if cb is not None and cb.available and self.clip_on:
+                    cb.set(str(m.get("s", ""))[:200000])
+                return
+            self.video.kick()                     # input -> screen will change: full fps
             if t in ("mm", "md", "mu"):
                 if "x" in m and "y" in m:
                     inp.move(*self._point(m))
@@ -960,7 +1558,47 @@ class Host:
         self.seen = collections.deque(maxlen=512)
         self.failures = collections.deque()
         self.tasks = set()
-        self.audio_hub = AudioHub(args.audio_source, args.audio_device) if args.audio else None
+        self.sources = AudioSources(args) if args.audio else None
+        self.cursor = CursorWatcher()
+        self.clipboard = Clipboard() if args.clipboard and not args.view_only else None
+        self.awake = KeepAwake()
+
+    def on_viewer_arrived(self, session):
+        self.awake.set(True)
+        self.awake.wake_display()
+        if IS_WIN and session.input is not None:
+            # Windows only lights a sleeping display / lock curtain on input.
+            try:
+                x, y = session.input.mouse.position
+                session.input.mouse.position = (x + 1, y)
+                session.input.mouse.position = (x, y)
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def services(self):
+        """Pointer shape, clipboard, lock/black-screen status, keep-awake."""
+        tick = 0
+        while True:
+            await asyncio.sleep(0.08)
+            tick += 1
+            live = [s for s in self.sessions.values() if s.connected and not s.closed]
+            self.awake.set(bool(live))
+            if not live:
+                continue
+            msg = self.cursor.poll()
+            if msg is not None:
+                for s in live:
+                    s.send(msg)
+            if self.clipboard is not None and tick % 6 == 0:
+                text = self.clipboard.poll()
+                if text:
+                    for s in live:
+                        if s.clip_on:
+                            s.send({"t": "clip", "s": text})
+            if tick % 12 == 0:
+                locked = screen_locked()
+                for s in live:
+                    s.send_status(locked)
 
     async def refresh_ice(self, http, force=False):
         if not force and time.monotonic() - self.ice_at < 600:
@@ -1078,6 +1716,7 @@ class Host:
     async def shutdown(self):
         for s in list(self.sessions.values()):
             await s.close()
+        self.awake.set(False)
 
 
 # ---- process management ----------------------------------------------------
@@ -1223,6 +1862,8 @@ def parse():
     p.add_argument("--new-password", action="store_true", help="generate a new password and save it")
     p.add_argument("--show-password", action="store_true", help="print name + password and exit")
     p.add_argument("--view-only", action="store_true", help="share the screen but ignore mouse/keyboard")
+    p.add_argument("--clipboard", action=argparse.BooleanOptionalAction, default=True,
+                   help="share copied text both ways (--no-clipboard to disable)")
     p.add_argument("--monitor", type=int, default=None,
                    help="screen to share at start: 1, 2, ... or 0 = all (default: primary)")
     p.add_argument("--max-width", type=int, default=1600,
@@ -1271,6 +1912,12 @@ def tune_encoders(max_mbps):
             mod.MAX_BITRATE = top
         if hasattr(mod, "DEFAULT_BITRATE"):
             mod.DEFAULT_BITRATE = min(2_500_000, top)
+        # Smaller RTP packets (aiortc default 1300 B payload, ~1360 B on the
+        # wire through TURN). Links with a lower MTU (VPNs, hotspots, PPPoE,
+        # some routers) silently drop the big ones: "connected" but a black
+        # picture, because key frames never arrive whole.
+        if hasattr(mod, "PACKET_MAX"):
+            mod.PACKET_MAX = 1100
 
 
 def redirect_log(path):
@@ -1306,10 +1953,11 @@ async def main_async(args, name, key, host_id):
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop_evt.set)
     runner = asyncio.ensure_future(host.run())
     stopper = asyncio.ensure_future(watch_stop(stop_evt))
+    services = asyncio.ensure_future(host.services())
     try:
         await asyncio.wait({runner, stopper}, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for t in (runner, stopper):
+        for t in (runner, stopper, services):
             t.cancel()
         await host.shutdown()
     if runner.done() and not runner.cancelled() and runner.exception():

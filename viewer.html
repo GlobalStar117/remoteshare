@@ -39,6 +39,13 @@
   #hostBtn.hide { display: none; }
   .badge { font-size: 11px; color: var(--amber); border: 1px solid rgba(214,165,33,.5); border-radius: 6px; padding: 1px 6px; white-space: nowrap; }
   .badge.hide { display: none; }
+  .recbadge { font: inherit; font-size: 12px; font-weight: 650; color: #fff; background: #c8302c; border: 0; border-radius: 6px;
+              padding: 3px 8px; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums; animation: recblink 1.6s infinite; }
+  .recbadge.hide { display: none; }
+  @keyframes recblink { 50% { background: #8f201d; } }
+  .btn.recording { color: #ff5b57; }
+  .recgo { width: 100%; margin: 2px 0 6px; padding: 10px; }
+  .recgo.stop { background: #c8302c; }
   #stats { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: 4px; font-size: 12px; }
   #stats.hide { display: none; }
   .spacer { margin-left: auto; }
@@ -134,6 +141,26 @@
   .setrow { display: flex; gap: 9px; align-items: flex-start; padding: 7px 4px; cursor: pointer; }
   .setrow input { margin-top: 2px; }
   .setrow small { display: block; color: var(--muted); }
+  .selrow { align-items: center; justify-content: space-between; cursor: default; }
+  .selrow select { background: var(--key); color: var(--txt); border: 1px solid var(--line); border-radius: 7px; height: 28px; padding: 0 6px; max-width: 190px; }
+  #banner { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); width: min(620px, calc(100% - 20px));
+            background: rgba(214,165,33,.14); border: 1px solid rgba(214,165,33,.55); color: #f3dfa6; border-radius: 10px;
+            padding: 9px 12px; z-index: 8; pointer-events: none; text-align: center; backdrop-filter: blur(6px); }
+  #banner.hide, #toast.hide { display: none; }
+  #toast { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; align-items: center;
+           background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; z-index: 9;
+           box-shadow: 0 10px 30px rgba(0,0,0,.45); white-space: nowrap; }
+  #toast .send { padding: 6px 12px; }
+  #srcList { max-height: min(52vh, 420px); overflow-y: auto; margin-top: 4px; }
+  .srchead { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 10px 4px 4px; }
+  .srcrow { display: flex; gap: 9px; align-items: flex-start; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
+  .srcrow:hover { background: var(--key); }
+  .srcrow.on { background: rgba(76,141,255,.14); }
+  .srcrow input { margin-top: 2px; }
+  .srcrow small { display: block; color: var(--muted); font-size: 11px; }
+  #srcErr { margin: 8px 4px 2px; color: var(--amber); }
+  #srcErr:empty { display: none; }
+  #optVol { width: 150px; }
   .linkbtn { background: var(--key); border: 1px solid var(--line); color: var(--txt); border-radius: 8px; padding: 7px 10px; cursor: pointer; width: 100%; margin-top: 6px; }
   .linkbtn:hover { background: var(--key-h); }
 
@@ -171,6 +198,7 @@
     </div>
     <button id="hostBtn" class="hide nofocus" title="Switch host"></button>
     <span id="viewOnly" class="badge hide">View only</span>
+    <button id="recBadge" class="recbadge hide nofocus" title="Stop and save the recording">● REC <span id="recTime">00:00</span></button>
     <span id="stats" class="hide"></span>
     <div class="spacer"></div>
     <div id="tools">
@@ -190,6 +218,9 @@
       <button class="btn nofocus" id="btnSet" title="Settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
       </button>
+      <button class="btn nofocus" id="btnRec" title="Record / screenshot">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/></svg>
+      </button>
       <button class="btn nofocus" id="btnStats" title="Connection stats">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
       </button>
@@ -202,6 +233,8 @@
   <div id="stage">
     <video id="video" autoplay playsinline tabindex="0"></video>
     <div id="rc"></div>
+    <div id="banner" class="hide"></div>
+    <div id="toast" class="hide"></div>
     <div id="overlay" class="layer"><div id="spin"></div><h1>Connecting…</h1><p>Reaching the relay.</p></div>
     <div id="connect" class="layer hidden">
       <div class="card">
@@ -240,6 +273,23 @@
     </div>
   </div>
 
+  <div class="pop" id="popAudio">
+    <h3>Sound from the host</h3>
+    <label class="setrow"><input type="checkbox" id="optMute"><span>Mute on this computer</span></label>
+    <div class="setrow selrow"><span>Volume</span><input type="range" id="optVol" min="0" max="1" step="0.05"></div>
+    <div id="srcList"></div>
+    <div id="srcErr" class="hint"></div>
+  </div>
+
+  <div class="pop" id="popRec">
+    <h3>Record this session</h3>
+    <button class="send recgo nofocus" id="recGo">● Start recording</button>
+    <label class="setrow"><input type="checkbox" id="recSound" checked>
+      <span>Include sound<small>What you hear from the host (pick the source with 🔊).</small></span></label>
+    <button class="linkbtn nofocus" id="snapGo">Save a screenshot (PNG)</button>
+    <p class="hint" id="recHint" style="margin:8px 4px 2px"></p>
+  </div>
+
   <div class="pop" id="popHot">
     <h3 id="hotTitle">Send a shortcut</h3>
     <div class="hkgrid" id="hkgrid"></div>
@@ -258,6 +308,19 @@
     <h3>Settings</h3>
     <label class="setrow"><input type="checkbox" id="optSwap">
       <span>Swap ⌘ and Ctrl<small id="swapHint">So Copy/Paste use the shortcut you're used to when the two computers run different systems.</small></span></label>
+    <label class="setrow"><input type="checkbox" id="optClip">
+      <span>Share clipboard<small>Text copied on either computer can be pasted on the other.</small></span></label>
+    <div class="setrow selrow"><span>Quality</span>
+      <select id="optQuality">
+        <option value="balanced">Balanced</option>
+        <option value="sharp">Sharp text (more bandwidth)</option>
+        <option value="fast">Fast &amp; smooth (slow networks)</option>
+      </select></div>
+    <div class="setrow selrow"><span>Network route</span>
+      <select id="optRoute">
+        <option value="auto">Automatic</option>
+        <option value="tcp">Always TCP (strict networks)</option>
+      </select></div>
     <label class="setrow"><input type="checkbox" id="optStats">
       <span>Show connection stats<small>Resolution, frame rate, bitrate, round-trip, route.</small></span></label>
     <button class="linkbtn" id="btnForget">Forget saved password for this host</button>
@@ -553,6 +616,50 @@ function onSignalError(d) {
 function hasTurn(servers) {
   return servers.some(s => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(u => /^turns?:/.test(String(u))));
 }
+/* Route: normally UDP through the TURN relay. Some networks drop large UDP
+   packets or throttle UDP (the picture stays black although "Connected"), so
+   when no picture arrives we switch this page to TCP through the same relay. */
+let routePref = store.get('route') || 'auto';          // 'auto' | 'tcp'
+let useTcp = routePref === 'tcp';
+function iceServersFor(tcp) {
+  if (!tcp) return ICE;
+  const out = [];
+  ICE.forEach(s => {
+    const urls = (Array.isArray(s.urls) ? s.urls : [s.urls]).map(String);
+    const tcpUrls = urls.filter(u => /^turns:/i.test(u) || (/^turn:/i.test(u) && /transport=tcp/i.test(u)));
+    urls.filter(u => /^turn:/i.test(u) && !/transport=/i.test(u)).forEach(u => tcpUrls.push(u + '?transport=tcp'));
+    if (tcpUrls.length) out.push(Object.assign({}, s, { urls: [...new Set(tcpUrls)] }));
+  });
+  return out.length ? out : ICE;
+}
+const tcpPossible = () => hasTurn(ICE);
+
+// Watch that video actually decodes once connected.
+let videoWatch = null;
+function watchVideo(my) {
+  clearInterval(videoWatch);
+  const since = performance.now();
+  let lastFrames = 0, lastProgress = performance.now();
+  videoWatch = setInterval(async () => {
+    if (my !== gen || !pc || phase !== 'connected') { clearInterval(videoWatch); return; }
+    let frames = 0, packets = 0, lost = 0;
+    try {
+      (await pc.getStats()).forEach(r => {
+        if (r.type === 'inbound-rtp' && r.kind === 'video') { frames = r.framesDecoded || 0; packets = r.packetsReceived || 0; lost = r.packetsLost || 0; }
+      });
+    } catch (e) { return; }
+    const now = performance.now();
+    if (frames > lastFrames) { lastFrames = frames; lastProgress = now; setNoVideo(false); return; }
+    const stuck = frames === 0 ? now - since > 6000 : now - lastProgress > 12000;
+    if (!stuck) return;
+    if (!useTcp && tcpPossible()) {
+      useTcp = true;
+      retry('No picture was getting through on this network (' + packets + ' packets received, ' + lost + ' lost). Retrying over TCP…', 300);
+    } else {
+      setNoVideo(true, packets, lost);
+    }
+  }, 1000);
+}
 function waitIce(p, ms) {
   if (p.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise(res => {
@@ -565,7 +672,10 @@ function waitIce(p, ms) {
 function cancelPending() { if (phase !== 'connected') { teardown(); phase = 'idle'; } clearTimeout(retryTimer); retryTimer = null; }
 function teardown() {
   gen++;
-  clearTimeout(answerTimer); clearTimeout(discTimer);
+  clearTimeout(answerTimer); clearTimeout(discTimer); clearInterval(videoWatch);
+  setNoVideo(false); hostStatus = null; renderBanner();
+  audioInfo = null; audioPrefApplied = false;
+  recPartEnd();                       // a recording continues in a new part after reconnecting
   releaseAll(false);
   if (dc) { try { dc.close(); } catch (e) {} }
   if (pc) { try { pc.close(); } catch (e) {} }
@@ -582,7 +692,8 @@ async function connect() {
   setStatus('Connecting to ' + target + '…', '');
   showOverlay('Connecting to “' + target + '”…', 'Setting up a direct, encrypted link.');
   try {
-    const p = pc = new RTCPeerConnection({ iceServers: ICE, iceTransportPolicy: hasTurn(ICE) ? 'relay' : 'all' });
+    const servers = iceServersFor(useTcp);
+    const p = pc = new RTCPeerConnection({ iceServers: servers, iceTransportPolicy: hasTurn(servers) ? 'relay' : 'all' });
     p.addTransceiver('video', { direction: 'recvonly' });
     p.addTransceiver('audio', { direction: 'recvonly' });
     const ch = dc = p.createDataChannel('control', { ordered: true });
@@ -604,13 +715,21 @@ async function connect() {
       if (s === 'connected') {
         phase = 'connected'; retries = 0; lastError = ''; updateLink();
         clearTimeout(discTimer); clearTimeout(answerTimer);
-        setStatus('Connected', 'on'); hideLayers(); setControlUI(); video.focus();
+        setStatus(useTcp ? 'Connected (TCP)' : 'Connected', 'on'); hideLayers(); setControlUI(); video.focus();
+        watchVideo(my);
+        if (rec.want && !rec.mr) recPartStart();
       } else if (s === 'disconnected') {
         setStatus('Connection unstable…', 'bad');
         clearTimeout(discTimer);
         discTimer = setTimeout(() => { if (my === gen && p.connectionState !== 'connected') retry('Connection lost.'); }, 5000);
       } else if (s === 'failed') {
-        retry(phase === 'connected' ? 'Connection lost.' : 'Could not reach the host (network / NAT). If this keeps happening, run the relay with TURN.');
+        if (phase !== 'connected' && !useTcp && tcpPossible()) {   // UDP blocked here: try TCP
+          useTcp = true;
+          retry('UDP seems blocked on this network. Retrying over TCP…', 300);
+        } else {
+          if (phase !== 'connected' && useTcp && routePref !== 'tcp') useTcp = false;   // TCP didn't help either
+          retry(phase === 'connected' ? 'Connection lost.' : 'Could not reach the host (network / NAT). If this keeps happening, check the TURN server.');
+        }
       }
     };
     await p.setLocalDescription(await p.createOffer());
@@ -675,9 +794,94 @@ function onHostMessage(raw) {
       sel.value = String(m.monitor);
     }
     sel.classList.toggle('hide', mons.length < 2);
+    $('optClip').disabled = !m.clipboard;
+    sendCtl({ t: 'quality', p: $('optQuality').value });
+    sendCtl({ t: 'clipsync', on: clipSync });
+  } else if (m.t === 'cursor') {
+    remoteCursor = m.css ? { plain: m.css }
+      : m.png ? { plain: `url("data:image/png;base64,${m.png}") ${m.hx} ${m.hy}, default`,
+                  hidpi: `-webkit-image-set(url("data:image/png;base64,${m.png}") 1x, url("data:image/png;base64,${m.png2}") 2x) ${m.hx} ${m.hy}, default` }
+      : null;
+    setControlUI();
+  } else if (m.t === 'status') {
+    hostStatus = m.state === 'ok' ? null : m; renderBanner();
+  } else if (m.t === 'audio') {
+    onAudioInfo(m);
+  } else if (m.t === 'clip') {
+    onHostClip(String(m.s || ''));
   }
 }
 $('monSel').addEventListener('change', (e) => { sendCtl({ t: 'monitor', i: Number(e.target.value) }); video.focus(); });
+
+/* ---------------- status banner (why the picture may be black) ---------------- */
+let hostStatus = null, noVideo = null;
+function setNoVideo(on, packets, lost) { noVideo = on ? { packets, lost } : null; renderBanner(); }
+function renderBanner() {
+  const b = $('banner'); if (!b) return;
+  let text = '';
+  const os = hostStatus && hostStatus.os === 'mac' ? 'macOS' : 'Windows';
+  if (hostStatus && hostStatus.state === 'locked') {
+    text = 'The host computer is locked (or showing a security prompt). Unlock it at the computer — ' + os + ' doesn’t let remote apps use the lock screen.';
+  } else if (hostStatus && hostStatus.state === 'error') {
+    text = 'The host can’t capture its screen right now (display asleep, screen locked, or its Remote Desktop session was closed). It keeps retrying.';
+  } else if (hostStatus && hostStatus.state === 'black') {
+    text = 'The host’s screen is completely black — its display may be off, or a Remote Desktop session to it was closed.';
+  } else if (noVideo) {
+    text = 'Connected, but no picture is getting through (' + noVideo.packets + ' video packets received, ' + noVideo.lost + ' lost). This network may be blocking video traffic.';
+  }
+  b.textContent = text;
+  b.classList.toggle('hide', !text || phase !== 'connected');
+}
+
+/* ---------------- clipboard sharing ---------------- */
+let clipSync = store.get('clip') !== '0';
+let hostClipboard = null;           // what the host's clipboard holds (as far as we know)
+let pendingPaste = null;
+function toast(text, actionLabel, action) {
+  const t = $('toast'); t.textContent = '';
+  const span = document.createElement('span'); span.textContent = text; t.appendChild(span);
+  if (actionLabel) {
+    const b = document.createElement('button'); b.className = 'send nofocus'; b.textContent = actionLabel;
+    b.addEventListener('click', () => { action(); t.classList.add('hide'); video.focus(); });
+    t.appendChild(b);
+  }
+  t.classList.remove('hide');
+  clearTimeout(t._timer); t._timer = setTimeout(() => t.classList.add('hide'), actionLabel ? 12000 : 1800);
+}
+function copyViaSelection(text) {
+  const prev = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+  document.body.appendChild(ta); ta.focus(); ta.select();
+  let ok = false; try { ok = document.execCommand('copy'); } catch (e) {}
+  ta.remove();
+  if (prev && prev.focus) prev.focus({ preventScroll: true });
+  return ok;
+}
+async function onHostClip(text) {
+  hostClipboard = text;
+  if (!clipSync || !text) return;
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); toast('Copied from the host'); return; } catch (e) {}
+  }
+  if (copyViaSelection(text)) { toast('Copied from the host'); return; }
+  // The browser needs a click before it lets a page write the clipboard.
+  toast('Text was copied on the host.', 'Copy here', () => copyViaSelection(text));
+}
+// Paste (⌘V / Ctrl+V): give the host this computer's clipboard first, then press V there.
+function isPasteCombo(e) { return clipSync && e.code === 'KeyV' && !e.altKey && (VIEWER_MAC ? e.metaKey : e.ctrlKey); }
+function finishPaste(text) {
+  if (!pendingPaste) return;
+  const code = pendingPaste.code; clearTimeout(pendingPaste.timer); pendingPaste = null;
+  if (text && text !== hostClipboard && canControl()) { sendCtl({ t: 'clip', s: text }); hostClipboard = text; }
+  keyDown(code); keyUp(code);
+}
+document.addEventListener('paste', (e) => {
+  if (!pendingPaste) return;
+  e.preventDefault();
+  finishPaste(e.clipboardData ? e.clipboardData.getData('text/plain') : null);
+});
 
 /* ---------------- control channel ---------------- */
 function canControl() { return phase === 'connected' && dc && dc.readyState === 'open' && !(hostInfo && hostInfo.viewOnly); }
@@ -685,13 +889,122 @@ function sendCtl(o) { if (dc && dc.readyState === 'open') { try { dc.send(JSON.s
 setInterval(() => sendCtl({ t: 'ping' }), 2000);           // host frees our slot if this stops
 // Closing / reloading the tab: tell the host right away so the slot frees instantly.
 window.addEventListener('pagehide', () => { sendCtl({ t: 'bye' }); try { pc && pc.close(); } catch (e) {} });
+
+/* ---------------- recording & screenshots ----------------
+   Records exactly what this viewer receives (screen + the chosen sound) with
+   the browser's MediaRecorder and saves it to Downloads. The recording is
+   split into parts every 30 min (bounded memory), after a reconnect, and when
+   the picture size changes, so every file stays valid. */
+const rec = { want: false, mr: null, part: 0, began: 0, partBegan: 0, size: '', timer: null };
+const REC_PART_MS = 30 * 60 * 1000;
+function recFormat(withAudio) {
+  const list = withAudio
+    ? [['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'mp4'], ['video/mp4;codecs=avc1,opus', 'mp4'], ['video/mp4', 'mp4'],
+       ['video/webm;codecs=vp9,opus', 'webm'], ['video/webm;codecs=vp8,opus', 'webm'], ['video/webm', 'webm']]
+    : [['video/mp4;codecs=avc1.42E01E', 'mp4'], ['video/mp4', 'mp4'], ['video/webm;codecs=vp9', 'webm'], ['video/webm', 'webm']];
+  for (const [type, ext] of list) { try { if (MediaRecorder.isTypeSupported(type)) return { type, ext }; } catch (e) {} }
+  return { type: '', ext: 'webm' };
+}
+function stamp(d) { const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`; }
+function fileName(d, suffix, ext) { return `RemoteShare_${String(target || 'host').replace(/[^\w.-]+/g, '-')}_${stamp(d)}${suffix}.${ext}`; }
+function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 120000);
+}
+const fmtSize = (n) => n > 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB';
+function recPartStart() {
+  const src = video.srcObject;
+  if (!(src instanceof MediaStream) || !src.getVideoTracks().length) return false;
+  const tracks = $('recSound').checked ? src.getTracks() : src.getVideoTracks();
+  const stream = new MediaStream(tracks.filter(t => t.readyState === 'live'));
+  const { type, ext } = recFormat(stream.getAudioTracks().length > 0);
+  let mr;
+  try {
+    mr = new MediaRecorder(stream, Object.assign({ videoBitsPerSecond: 4000000, audioBitsPerSecond: 128000 }, type ? { mimeType: type } : {}));
+  } catch (e) { toast('This browser can’t record video.'); return false; }
+  const chunks = [], when = new Date();
+  mr.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  mr.onstop = () => {
+    if (!chunks.length) return;
+    const blob = new Blob(chunks, { type: (mr.mimeType || type || 'video/webm').split(';')[0] });
+    if (blob.size < 4096) return;                   // nothing worth keeping
+    const n = ++rec.part;                           // numbered by files actually saved
+    saveBlob(blob, fileName(when, n > 1 ? '_part' + n : '', ext));
+    toast('Recording saved to Downloads (' + fmtSize(blob.size) + ')');
+  };
+  mr.onerror = (e) => { toast('Recording stopped: ' + ((e.error && e.error.message) || 'error')); recPartEnd(); };
+  mr.start(1000);                                   // 1 s chunks: little lost on a crash
+  rec.mr = mr; rec.partBegan = performance.now(); rec.size = video.videoWidth + 'x' + video.videoHeight;
+  return true;
+}
+function recPartEnd() {
+  const mr = rec.mr; rec.mr = null;
+  if (mr && mr.state !== 'inactive') { try { mr.stop(); } catch (e) {} }
+}
+function recStart() {
+  if (phase !== 'connected' || rec.want) return;
+  rec.part = 0;
+  if (!recPartStart()) return;
+  rec.want = true; rec.began = performance.now();
+  rec.timer = setInterval(recTick, 500);
+  sendCtl({ t: 'rec', on: true });
+  recUI(); closeAll(); video.focus();
+}
+function recStop() {
+  if (!rec.want) return;
+  rec.want = false; clearInterval(rec.timer); recPartEnd();
+  sendCtl({ t: 'rec', on: false });
+  recUI();
+}
+function recTick() {
+  const s = Math.floor((performance.now() - rec.began) / 1000), p = (n) => String(n).padStart(2, '0');
+  $('recTime').textContent = (s >= 3600 ? Math.floor(s / 3600) + ':' : '') + p(Math.floor(s / 60) % 60) + ':' + p(s % 60);
+  if (rec.mr && performance.now() - rec.partBegan > REC_PART_MS) { recPartEnd(); recPartStart(); }
+}
+function recUI() {
+  const on = rec.want;
+  $('recBadge').classList.toggle('hide', !on);
+  $('btnRec').classList.toggle('recording', on);
+  $('recGo').textContent = on ? '■ Stop and save' : '● Start recording';
+  $('recGo').classList.toggle('stop', on);
+  $('recSound').disabled = on;
+  if (on) recTick();
+  const f = typeof MediaRecorder !== 'undefined' ? recFormat($('recSound').checked) : null;
+  $('recHint').textContent = !f ? 'This browser can’t record.'
+    : 'Saved to your Downloads as ' + f.ext.toUpperCase() + '. Long recordings are saved in 30-minute parts.';
+}
+function snapshot() {
+  const w = video.videoWidth, h = video.videoHeight;
+  if (!w || !h) { toast('No picture to capture yet.'); return; }
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  c.getContext('2d').drawImage(video, 0, 0, w, h);
+  c.toBlob((b) => { if (b) { saveBlob(b, fileName(new Date(), '', 'png')); toast('Screenshot saved to Downloads'); } }, 'image/png');
+  closeAll(); video.focus();
+}
+// A new picture size (screen switch, quality change) starts a new part.
+video.addEventListener('resize', () => {
+  if (!rec.mr || !video.videoWidth) return;
+  const now = video.videoWidth + 'x' + video.videoHeight;
+  if (rec.size === '0x0') { rec.size = now; return; }   // part began before the first frame
+  if (rec.size !== now) { recPartEnd(); recPartStart(); }
+});
+window.addEventListener('beforeunload', (e) => { if (rec.want) { e.preventDefault(); e.returnValue = ''; } });
 window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });   // back/forward cache
 function setControlUI() {
   const vo = !!(hostInfo && hostInfo.viewOnly);
   $('viewOnly').classList.toggle('hide', !vo || phase !== 'connected');
   ['btnKbd', 'btnHot', 'btnType'].forEach(id => { $(id).style.display = vo ? 'none' : ''; });
-  video.style.cursor = vo ? 'default' : 'crosshair';
+  // Normal pointer; while controlling it takes the host's shape (I-beam, hand, resize…).
+  video.style.cursor = 'default';
+  if (!vo && phase === 'connected' && remoteCursor) {
+    video.style.cursor = remoteCursor.plain;
+    if (remoteCursor.hidpi) video.style.cursor = remoteCursor.hidpi;   // ignored where unsupported
+  }
+  renderBanner();
 }
+let remoteCursor = null;
 
 /* ---------------- mouse ---------------- */
 function contentRect() {
@@ -859,6 +1172,11 @@ function releaseAll(send = true) {
 window.addEventListener('keydown', (e) => {
   if (e.code === 'Escape' && anyPopOpen()) { closeAll(); e.preventDefault(); return; }
   if (typingInUI() || uiBlocking() || !canControl() || !e.code) return;
+  if (isPasteCombo(e) && !e.repeat) {
+    // Don't block it: the browser then fires 'paste' with this computer's clipboard.
+    pendingPaste = { code: mapCode('KeyV'), timer: setTimeout(() => finishPaste(null), 150) };
+    return;
+  }
   e.preventDefault();
   keyDown(mapCode(e.code));
 });
@@ -958,7 +1276,7 @@ $('sendText').addEventListener('click', () => {
 });
 
 /* ---------------- toolbar ---------------- */
-const pops = { popHot: 'btnHot', popType: 'btnType', popSet: 'btnSet' };
+const pops = { popHot: 'btnHot', popType: 'btnType', popSet: 'btnSet', popAudio: 'btnAudio', popRec: 'btnRec' };
 function anyPopOpen() { return Object.keys(pops).some(p => $(p).classList.contains('show')); }
 function closeAll() { Object.entries(pops).forEach(([p, b]) => { $(p).classList.remove('show'); $(b).classList.remove('on'); }); }
 function togglePop(pop) {
@@ -969,6 +1287,12 @@ function togglePop(pop) {
 $('btnHot').addEventListener('click', () => togglePop('popHot'));
 $('btnType').addEventListener('click', () => { if (togglePop('popType')) $('typebox').focus(); });
 $('btnSet').addEventListener('click', () => togglePop('popSet'));
+if (typeof MediaRecorder === 'undefined') $('recGo').disabled = true;
+$('btnRec').addEventListener('click', () => { togglePop('popRec'); recUI(); });
+$('recGo').addEventListener('click', () => { if (rec.want) recStop(); else if (phase === 'connected') recStart(); else toast('Connect first, then record.'); });
+$('recBadge').addEventListener('click', recStop);
+$('recSound').addEventListener('change', recUI);
+$('snapGo').addEventListener('click', snapshot);
 $('btnKbd').addEventListener('click', () => { const o = $('osk').classList.toggle('show'); $('btnKbd').classList.toggle('on', o); });
 $('btnForget').addEventListener('click', () => { if (target) { store.set('key.' + target, null); } closeAll(); key = null; teardown(); phase = 'idle'; showCard(true, 'Saved password removed.'); });
 $('btnSwitch').addEventListener('click', () => { closeAll(); showCard(false); });
@@ -1002,13 +1326,92 @@ $('relayForm').addEventListener('submit', async (e) => {
 function toggleStats(on) { statsEl.classList.toggle('hide', !on); $('btnStats').classList.toggle('on', on); $('optStats').checked = on; store.set('stats', on ? '1' : '0'); }
 $('btnStats').addEventListener('click', () => toggleStats(statsEl.classList.contains('hide')));
 $('optStats').addEventListener('change', (e) => toggleStats(e.target.checked));
+$('optClip').checked = clipSync;
+$('optClip').addEventListener('change', (e) => { clipSync = e.target.checked; store.set('clip', clipSync ? '1' : '0'); sendCtl({ t: 'clipsync', on: clipSync }); });
+$('optQuality').value = store.get('quality') || 'balanced';
+$('optQuality').addEventListener('change', (e) => { store.set('quality', e.target.value); sendCtl({ t: 'quality', p: e.target.value }); video.focus(); });
+$('optRoute').value = routePref;
+$('optRoute').addEventListener('change', (e) => {
+  routePref = e.target.value; store.set('route', routePref === 'tcp' ? 'tcp' : null);
+  useTcp = routePref === 'tcp'; closeAll();
+  if (target && key) { retries = 0; connect(); }        // reconnect on the chosen route
+});
 function updateAudioBtn() {
-  const muted = video.muted;
-  $('mute').style.display = muted ? '' : 'none'; $('waves').style.display = muted ? 'none' : '';
-  $('btnAudio').classList.toggle('warn', muted);
-  $('btnAudio').title = muted ? 'Sound is off — click to unmute' : 'Mute';
+  const off = video.muted || (audioInfo && audioInfo.current === 'off');
+  $('mute').style.display = off ? '' : 'none'; $('waves').style.display = off ? 'none' : '';
+  $('btnAudio').classList.toggle('warn', off);
+  $('btnAudio').title = 'Sound: choose what to hear';
+  $('optMute').checked = video.muted;
 }
-$('btnAudio').addEventListener('click', () => { autoMuted = false; video.muted = !video.muted; if (!video.muted) video.play().catch(() => {}); updateAudioBtn(); });
+$('btnAudio').addEventListener('click', () => {
+  if (autoMuted) { autoMuted = false; video.muted = false; video.play().catch(() => {}); }   // first click = unmute
+  if (togglePop('popAudio')) sendCtl({ t: 'audiolist' });          // fresh device list
+  updateAudioBtn();
+});
+$('optMute').addEventListener('change', (e) => { autoMuted = false; video.muted = e.target.checked; if (!video.muted) video.play().catch(() => {}); updateAudioBtn(); });
+$('optVol').value = store.get('vol') || '1';
+video.volume = Number($('optVol').value);
+$('optVol').addEventListener('input', (e) => { video.volume = Number(e.target.value); store.set('vol', e.target.value); });
+
+/* ---------------- sound source on the host ---------------- */
+let audioInfo = null, audioPrefApplied = false;
+const AUDIO_GROUPS = [
+  ['output', 'Speakers — what the host is playing'],
+  ['loopback', 'System sound devices'],
+  ['input', 'Microphones & inputs'],
+];
+function renderAudio() {
+  const list = $('srcList'); list.textContent = '';
+  const a = audioInfo;
+  if (!a || a.disabled) {
+    list.textContent = a && a.disabled ? 'Sound is turned off on the host (started with --no-audio).' : 'Connect to see the host’s sound devices.';
+    $('srcErr').textContent = ''; return;
+  }
+  const make = (id, name, sub) => {
+    const row = document.createElement('label'); row.className = 'srcrow' + (a.current === id ? ' on' : '');
+    const r = document.createElement('input'); r.type = 'radio'; r.name = 'src'; r.checked = a.current === id;
+    r.addEventListener('change', () => chooseAudio(id));
+    const t = document.createElement('span'); t.textContent = name;
+    if (sub) { const s = document.createElement('small'); s.textContent = sub; t.appendChild(s); }
+    row.append(r, t); return row;
+  };
+  AUDIO_GROUPS.forEach(([kind, title]) => {
+    const items = (a.sources || []).filter(s => s.kind === kind);
+    if (!items.length) return;
+    const h = document.createElement('div'); h.className = 'srchead'; h.textContent = title; list.appendChild(h);
+    items.forEach(s => list.appendChild(make(s.id, s.name, s.default ? 'follows the system setting' : '')));
+  });
+  const h = document.createElement('div'); h.className = 'srchead'; h.textContent = 'Other'; list.appendChild(h);
+  list.appendChild(make('off', 'No sound', 'saves bandwidth; turns the host’s mic off'));
+  let hint = '';
+  if (a.error) hint = 'Couldn’t use that device: ' + a.error;
+  else if (hostOS() === 'mac' && !(a.sources || []).some(s => s.kind === 'loopback'))
+    hint = 'To hear what the Mac itself plays, install BlackHole on it (see README → Audio).';
+  $('srcErr').textContent = hint;
+}
+function chooseAudio(id) {
+  if (!audioInfo) return;
+  audioInfo.current = id; renderAudio(); updateAudioBtn();
+  sendCtl({ t: 'audiosrc', id });
+  if (id !== 'off' && video.muted) { autoMuted = false; video.muted = false; video.play().catch(() => {}); updateAudioBtn(); }
+}
+function onAudioInfo(m) {
+  audioInfo = m;
+  // Re-apply this browser's last choice for this host (once per connection).
+  const pref = store.get('audiosrc.' + target);
+  const started = !!(m.current || m.error);          // the host has tried its default
+  if (!audioPrefApplied) {
+    if (started) {
+      audioPrefApplied = true;
+      if (pref && pref !== m.current && (pref === 'off' || (m.sources || []).some(s => s.id === pref))) {
+        audioInfo.current = pref; sendCtl({ t: 'audiosrc', id: pref });
+      }
+    }
+  } else if (m.current && !m.error) {
+    store.set('audiosrc.' + target, m.current);      // remember what actually works
+  }
+  renderAudio(); updateAudioBtn();
+}
 const btnFull = $('btnFull');
 btnFull.addEventListener('click', async () => {
   if (!document.fullscreenElement) {
@@ -1043,7 +1446,7 @@ const fmtRate = (kbps) => kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : kb
       if (pair) {
         if (pair.currentRoundTripTime != null) rtt = Math.round(pair.currentRoundTripTime * 1000);
         const lc = byId.get(pair.localCandidateId);
-        route = lc ? (lc.candidateType === 'relay' ? 'via TURN' : 'direct') : '';
+        route = lc ? (lc.candidateType === 'relay' ? 'via TURN/' + String(lc.relayProtocol || 'udp').toUpperCase() : 'direct') : '';
       }
       statsEl.textContent = `${video.videoWidth}×${video.videoHeight}  ${fps} fps  ${fmtRate(kbps)}  ${rtt} ms  ${route}`;
     } catch (e) {}
