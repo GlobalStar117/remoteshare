@@ -455,16 +455,22 @@ def make_input():
 VP8_VIDEO = {"codec": "vp8", "encoder": "libvpx", "label": "VP8 on CPU", "pix_fmt": "yuv420p", "options": {}}
 VIDEO = dict(VP8_VIDEO)
 H264_OPTIONS = {
-    "h264_nvenc": {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "rc": "cbr",
-                   "forced-idr": "1", "rc-lookahead": "0", "profile": "baseline"},
+    "h264_nvenc": {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "rc": "vbr",
+                   "cq": "23", "forced-idr": "1", "rc-lookahead": "0", "profile": "baseline"},
     "h264_qsv": {"preset": "veryfast", "async_depth": "1", "look_ahead": "0", "forced_idr": "1",
                  "profile": "baseline"},
     "h264_amf": {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr",
-                 "profile": "constrained_baseline", "header_insertion_mode": "idr"},
+                 "profile": "constrained_baseline", "forced_idr": "1", "latency": "1",
+                 "async_depth": "1"},
     "h264_mf": {"hw_encoding": "1", "scenario": "display_remoting", "rate_control": "cbr"},
     "h264_videotoolbox": {"realtime": "1", "allow_sw": "0", "profile": "baseline"},
-    "libx264": {"preset": "ultrafast", "tune": "zerolatency", "profile": "baseline"},
+    # Quality-based (CRF 20) with the bitrate as a ceiling: sharp text, few bits
+    # when little changes, and frames re-sent while the screen is still refine
+    # it further. No scene-cut key frames (they'd only cause bursts).
+    "libx264": {"preset": "superfast", "tune": "zerolatency", "profile": "baseline", "crf": "20",
+                "x264-params": "scenecut=0"},
 }
+QUALITY_BASED = {"libx264", "h264_nvenc"}    # these use the bitrate only as a ceiling
 GPU_ENCODERS = {"windows": ["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"],
                 "mac": ["h264_videotoolbox"], "linux": ["h264_nvenc"]}
 ENCODER_NAMES = {"h264_nvenc": "NVIDIA NVENC", "h264_qsv": "Intel Quick Sync", "h264_amf": "AMD AMF",
@@ -540,7 +546,7 @@ def select_video_encoder(mode):
         return notes
     import av
     available = av.codecs_available
-    delayed = None
+    delayed, missing = None, []
     for name in (GPU_ENCODERS.get(OS_NAME, []) if mode in ("auto", "hardware") else []):
         if name not in available:
             continue
@@ -548,10 +554,12 @@ def select_video_encoder(mode):
         try:
             works, no_delay, ms = _with_timeout(lambda n=name: _probe_encoder(n, "nv12", H264_OPTIONS[n]), 12)
         except Exception as e:  # noqa: BLE001  (no such GPU, driver too old...)
-            notes.append("%s not usable (%s)" % (label, str(e).splitlines()[0][:80] or e.__class__.__name__))
+            # Normal on PCs without that GPU: the reason only matters if a GPU was asked for.
+            missing.append(label if mode != "hardware" else "%s: %s" % (
+                label, (str(e).splitlines() or [""])[0][:60] or e.__class__.__name__))
             continue
         if not works:
-            notes.append("%s gave no output" % label)
+            missing.append(label)
         elif no_delay:
             VIDEO = {"codec": "h264", "encoder": name, "label": "H.264 on GPU (%s)" % label,
                      "pix_fmt": "nv12", "options": H264_OPTIONS[name], "ms": ms}
@@ -575,6 +583,9 @@ def select_video_encoder(mode):
                  "pix_fmt": "yuv420p", "options": H264_OPTIONS["libx264"], "ms": ms}
     else:
         VIDEO = dict(VP8_VIDEO)
+    if missing:
+        notes.append("no GPU video encoder on this computer (checked %s), so the CPU encodes"
+                     " (that's fine: x264 is very fast)" % "; ".join(missing))
     return notes
 
 
@@ -606,14 +617,24 @@ class FastH264Encoder(H264Encoder):
         c.options = opts
         self.ctx, self.rate, self.made = c, rate, time.monotonic()
 
+    def _rate_changed(self, rate, now):
+        """Worth applying a new bandwidth estimate? Quality-based encoders only
+        use it as a ceiling, so they react to big moves only (reopening costs
+        a key frame)."""
+        if self.name in QUALITY_BASED:
+            return max(rate, self.rate) > 2 * min(rate, self.rate) and now - self.made > 10
+        return abs(rate - self.rate) > 0.3 * self.rate and now - self.made > 4
+
     def _encode_frame(self, frame, force_keyframe):
         rate, now, c = self.target_bitrate, time.monotonic(), self.ctx
         if c is not None and (frame.width != c.width or frame.height != c.height):
             c = self.ctx = None
-        elif c is not None and abs(rate - self.rate) > 0.3 * self.rate and now - self.made > 4:
+        elif c is not None and self._rate_changed(rate, now):
             if self.name in ("h264_nvenc", "h264_qsv"):       # these follow bitrate live
                 try:
                     c.bit_rate, self.rate = rate, rate
+                    if self.name == "h264_nvenc":
+                        c.max_bit_rate = rate             # vbr+cq: the ceiling is what counts
                 except Exception:  # noqa: BLE001
                     c = self.ctx = None
             else:                                             # others: reopen (new key frame)
@@ -725,9 +746,9 @@ def resolve_monitor(index, monitors):
 
 
 QUALITY = {               # viewer-selectable: (max width, fps); None = host flags
-    "balanced": None,
-    "sharp": (2560, 24),
-    "fast": (1280, 30),
+    "balanced": None,         # --max-width (default 2560: a full-HD screen is sent 1:1)
+    "sharp": (0, 30),         # always native resolution, even 4K
+    "fast": (1280, 30),       # smaller picture for slow networks
 }
 IDLE_FPS = 6              # capture rate while nothing on screen changes
 
@@ -739,47 +760,60 @@ class DxgiScreen:
     """Windows Desktop Duplication (DXGI, through dxcam): the graphics card
     hands over the screen image in ~1-3 ms instead of ~15-30 ms with GDI, and
     reports when nothing changed, so a still screen costs almost nothing.
-    One per screen, shared by every viewer of that screen."""
+    One per DXGI output, shared by every viewer of that screen."""
 
-    _lock = threading.Lock()
-    _open = {}
+    _lock = threading.Lock()        # guards _open and refs
+    _gpu = threading.Lock()         # one D3D11 context per graphics card: one grab at a time
+    _open = {}                      # (device, output) -> instance
 
-    @classmethod
-    def acquire(cls, geom):
-        key = (geom["left"], geom["top"], geom["width"], geom["height"])
-        with cls._lock:
-            inst = cls._open.get(key)
-            if inst is None:
-                inst = cls._open[key] = cls(key)
-            inst.refs += 1
-            return inst
-
-    def __init__(self, key):
+    @staticmethod
+    def _dxcam():
         if "comtypes" not in sys.modules:
             sys.coinit_flags = 0                # multithreaded COM, like the rest of the host
         import dxcam
-        factory = vars(dxcam).get("__factory")
+        return dxcam
+
+    @classmethod
+    def acquire(cls, geom):
+        dxcam = cls._dxcam()
+        want = (geom["left"], geom["top"], geom["width"], geom["height"])
         hit = None
-        for d, outputs in enumerate(getattr(factory, "outputs", [])):
+        for d, outputs in enumerate(getattr(vars(dxcam).get("__factory"), "outputs", [])):
             for o, out in enumerate(outputs):
                 out.update_desc()
                 r = out.desc.DesktopCoordinates
-                if (r.left, r.top, r.right - r.left, r.bottom - r.top) == key:
+                if (r.left, r.top, r.right - r.left, r.bottom - r.top) == want:
                     hit = (d, o)
         if hit is None:
             raise RuntimeError("this screen isn't a DXGI output (another graphics adapter?)")
+        with cls._lock:
+            inst = cls._open.get(hit)
+            if inst is None:
+                inst = cls._open[hit] = cls(dxcam, hit)
+            inst.refs += 1
+            return inst
+
+    def __init__(self, dxcam, hit):
         self.cam = dxcam.create(device_idx=hit[0], output_idx=hit[1], output_color="BGRA",
                                 processor_backend="numpy", max_buffer_len=2)
-        self.key, self.refs, self.seq, self.frame = key, 0, 0, None
-        self.lock = threading.Lock()
+        # dxcam's own recovery waits in a loop (up to forever) while Windows
+        # shows the lock screen / a UAC prompt, or after a GPU reset or a
+        # display change, which would freeze our capture thread. Fail fast
+        # instead: the caller switches to GDI and retries DXGI later.
+        def no_recovery(*_a, **_k):
+            raise RuntimeError("display changed (lock screen, UAC prompt, GPU reset or resolution change)")
+        self.cam._recover_output = no_recovery
+        self.key, self.refs, self.seq, self.frame = hit, 0, 0, None
 
     def poll(self):
         """-> (sequence number, newest BGRA image or None). The number only
-        changes when the screen did."""
-        with self.lock:
+        changes when the picture did (pointer-only updates don't count)."""
+        with DxgiScreen._gpu:
             img = self.cam.grab(new_frame_only=True)
             if img is not None:
-                self.frame, self.seq = img, self.seq + 1
+                dup = getattr(self.cam, "_duplicator", None)
+                if self.frame is None or getattr(dup, "accumulated_frames", 1) > 0:
+                    self.frame, self.seq = img, self.seq + 1
             return self.seq, self.frame
 
     def release(self):
@@ -788,10 +822,10 @@ class DxgiScreen:
             if self.refs > 0:
                 return
             DxgiScreen._open.pop(self.key, None)
-        try:
-            self.cam.release()
-        except Exception:  # noqa: BLE001
-            pass
+            try:
+                self.cam.release()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class ScreenTrack(MediaStreamTrack):
@@ -869,7 +903,7 @@ class ScreenTrack(MediaStreamTrack):
         sct, refreshed, prev, area = None, 0.0, None, None
         dx, dx_seq, dx_retry, dx_note = None, -1, 0.0, 0.0
         last_pub = last_change = err_at = 0.0
-        black_since, size = None, None
+        black_since, size, refine = None, None, []
         nxt = time.monotonic()
         try:
             while not self._halt.is_set():
@@ -896,7 +930,7 @@ class ScreenTrack(MediaStreamTrack):
                         try:
                             dx, dx_seq = DxgiScreen.acquire(self.geom), -1
                         except Exception as e:  # noqa: BLE001
-                            dx_retry = now + 60
+                            dx_retry = now + 15
                             if now - dx_note > 300:
                                 log("fast capture (DXGI) unavailable here (%s); using GDI" % e)
                                 dx_note = now
@@ -923,10 +957,20 @@ class ScreenTrack(MediaStreamTrack):
                         if not self._post(self._publish, frame):
                             break
                         last_pub = now
+                        # "Sharpen when still": once the screen stops changing, re-send
+                        # the picture a few times so the encoder refines it to full
+                        # quality within a fraction of a second (motion frames are
+                        # coarser), like Chrome Remote Desktop's quality top-off.
+                        refine = [now + 0.1, now + 0.3, now + 0.7]
                         if black:
                             black_since = black_since or now
                         else:
                             black_since = None
+                    elif refine and now >= refine[0]:
+                        refine.pop(0)
+                        if not self._post(self._new.set):
+                            break
+                        last_pub = now
                     elif now - last_pub > 1.0:      # keep-alive while nothing changes
                         if not self._post(self._new.set):
                             break
@@ -2069,7 +2113,8 @@ class Host:
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001
-                    log("relay unreachable (%s); retry in %ds" % (e.__class__.__name__, backoff))
+                    log("can't reach the relay at %s (%s): is relay.py running on the server? "
+                        "Retrying in %ds…" % (self.args.signal, e.__class__.__name__, backoff))
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30)
 
@@ -2226,10 +2271,10 @@ def parse():
                    help="share copied text both ways (--no-clipboard to disable)")
     p.add_argument("--monitor", type=int, default=None,
                    help="screen to share at start: 1, 2, ... or 0 = all (default: primary)")
-    p.add_argument("--max-width", type=int, default=1600,
+    p.add_argument("--max-width", type=int, default=2560,
                    help="cap the streamed width in px (0 = native). Lower = less CPU")
     p.add_argument("--fps", type=int, default=30, help="frame rate (default: 30)")
-    p.add_argument("--max-bitrate", type=float, default=8.0,
+    p.add_argument("--max-bitrate", type=float, default=12.0,
                    help="video bitrate ceiling in Mbps; adapts down on slow links (default: 8)")
     p.add_argument("--max-viewers", type=int, default=3)
     p.add_argument("--audio", action=argparse.BooleanOptionalAction, default=True,
@@ -2268,15 +2313,23 @@ def passthrough_args():
 
 
 def tune_encoders(max_mbps):
-    """aiortc caps VP8 at 1.5 Mbps (blurry text). Raise the ceiling; the
-    browser's bandwidth estimate (REMB) still pulls it down on slow links."""
+    """aiortc caps VP8 at 1.5 Mbps and H.264 at 3 Mbps (blurry text) and lets
+    the browser's bandwidth estimate (REMB) push it down to 0.25-0.5 Mbps.
+    That estimate starts low and only rises while the stream already uses
+    most of it, so a screen that is mostly still keeps it low, and then every
+    scroll or window switch is starved (~0.7 Mbps measured: blocky, blurry).
+    Start high, keep a floor, raise the ceiling. H.264 here is quality-based,
+    so the ceiling is only reached during big changes."""
     from aiortc.codecs import vpx, h264
-    top = int(max(0.5, max_mbps) * 1e6)
+    top = int(max(1.0, max_mbps) * 1e6)
+    floors = {vpx: 1_500_000, h264: 2_500_000}
     for mod in (vpx, h264):
         if hasattr(mod, "MAX_BITRATE"):
             mod.MAX_BITRATE = top
+        if hasattr(mod, "MIN_BITRATE"):
+            mod.MIN_BITRATE = min(floors[mod], top)
         if hasattr(mod, "DEFAULT_BITRATE"):
-            mod.DEFAULT_BITRATE = min(2_500_000, top)
+            mod.DEFAULT_BITRATE = min(6_000_000, top)
         # Smaller RTP packets (aiortc default 1300 B payload, ~1360 B on the
         # wire through TURN). Links with a lower MTU (VPNs, hotspots, PPPoE,
         # some routers) silently drop the big ones: "connected" but a black

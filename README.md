@@ -128,8 +128,13 @@ The relay's own page also becomes `https://remote.example.com/`.
   ⌘V / Ctrl+V pastes your computer's clipboard on the host. Turn it off in
   Settings, or on the host with `--no-clipboard`. On a plain-HTTP page the
   browser sometimes needs one click: a "Copy here" button appears.
-- **Quality (Settings):** *Balanced*, *Sharp text* (up to 2560 px), or *Fast &
-  smooth* (1280 px, for slow networks).
+- **Quality (Settings):**
+  - *Balanced* (default): a full-HD screen is sent 1:1, never shrunk.
+  - *Native resolution*: even a 4K screen is sent at full size.
+  - *Fast & smooth*: 1280 px, for slow networks.
+
+  When the screen stops changing, the picture is sharpened to full quality
+  within a fraction of a second.
 - **Record (⏺):** records what you see and hear of the host: MP4 in Chrome,
   Edge and Safari, WebM in Firefox. Sound is included unless you untick it.
   - A red **● REC** timer shows while recording. Click it to stop.
@@ -228,9 +233,9 @@ force it per browser in Settings → Network route → *Always TCP*.
 | `--signal` | baked-in relay | relay URL (`ws://` or `wss://…/ws`); env `REMOTESHARE_SIGNAL` also works |
 | `--name` | computer name | name shown in the viewer (saved) |
 | `--monitor` | primary | screen at start: `1`, `2`, … or `0` = all (switchable from the viewer) |
-| `--max-width` | 1600 | cap the streamed width; lower = less CPU. `0` = native |
+| `--max-width` | 2560 | cap the streamed width (full-HD screens are sent 1:1). `0` = native |
 | `--fps` | 30 | frame rate |
-| `--max-bitrate` | 8 | video ceiling in Mbps (adapts down automatically on slow links) |
+| `--max-bitrate` | 12 | video ceiling in Mbps. H.264 is quality-based, so this is only reached during big changes |
 | `--max-viewers` | 3 | simultaneous viewers |
 | `--audio` / `--no-audio` | on | stream sound |
 | `--audio-source` | auto | `system` (Windows loopback / macOS BlackHole) or `mic` |
