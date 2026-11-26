@@ -286,6 +286,8 @@
     <button class="send recgo nofocus" id="recGo">● Start recording</button>
     <label class="setrow"><input type="checkbox" id="recSound" checked>
       <span>Include sound<small>What you hear from the host (pick the source with 🔊).</small></span></label>
+    <div class="setrow selrow"><span>Save to</span>
+      <span><b id="recWhere">Downloads</b> <button class="linkish nofocus" id="recWhereBtn">Choose folder…</button></span></div>
     <button class="linkbtn nofocus" id="snapGo">Save a screenshot (PNG)</button>
     <p class="hint" id="recHint" style="margin:8px 4px 2px"></p>
   </div>
@@ -675,7 +677,7 @@ function teardown() {
   clearTimeout(answerTimer); clearTimeout(discTimer); clearInterval(videoWatch);
   setNoVideo(false); hostStatus = null; renderBanner();
   audioInfo = null; audioPrefApplied = false;
-  recPartEnd();                       // a recording continues in a new part after reconnecting
+  if (rec.want) comp.detach();        // the recording keeps the last picture until reconnected
   releaseAll(false);
   if (dc) { try { dc.close(); } catch (e) {} }
   if (pc) { try { pc.close(); } catch (e) {} }
@@ -717,7 +719,7 @@ async function connect() {
         clearTimeout(discTimer); clearTimeout(answerTimer);
         setStatus(useTcp ? 'Connected (TCP)' : 'Connected', 'on'); hideLayers(); setControlUI(); video.focus();
         watchVideo(my);
-        if (rec.want && !rec.mr) recPartStart();
+        if (rec.want) comp.attach(video.srcObject);   // same recording, new connection
       } else if (s === 'disconnected') {
         setStatus('Connection unstable…', 'bad');
         clearTimeout(discTimer);
@@ -837,16 +839,19 @@ function renderBanner() {
 let clipSync = store.get('clip') !== '0';
 let hostClipboard = null;           // what the host's clipboard holds (as far as we know)
 let pendingPaste = null;
-function toast(text, actionLabel, action) {
+// toast(text) · toast(text, 'Label', fn) · toast(text, [['Label', fn], ...], null, { sticky: true })
+function toast(text, label, action, opts) {
+  const actions = Array.isArray(label) ? label : label ? [[label, action]] : [];
   const t = $('toast'); t.textContent = '';
   const span = document.createElement('span'); span.textContent = text; t.appendChild(span);
-  if (actionLabel) {
-    const b = document.createElement('button'); b.className = 'send nofocus'; b.textContent = actionLabel;
-    b.addEventListener('click', () => { action(); t.classList.add('hide'); video.focus(); });
+  actions.forEach(([l, fn], i) => {
+    const b = document.createElement('button'); b.className = (i ? 'linkish' : 'send') + ' nofocus'; b.textContent = l;
+    b.addEventListener('click', () => { t.classList.add('hide'); fn(); video.focus(); });
     t.appendChild(b);
-  }
+  });
   t.classList.remove('hide');
-  clearTimeout(t._timer); t._timer = setTimeout(() => t.classList.add('hide'), actionLabel ? 12000 : 1800);
+  clearTimeout(t._timer);
+  if (!(opts && opts.sticky)) t._timer = setTimeout(() => t.classList.add('hide'), actions.length ? 12000 : 2200);
 }
 function copyViaSelection(text) {
   const prev = document.activeElement;
@@ -892,16 +897,99 @@ window.addEventListener('pagehide', () => { sendCtl({ t: 'bye' }); try { pc && p
 
 /* ---------------- recording & screenshots ----------------
    Records exactly what this viewer receives (screen + the chosen sound) with
-   the browser's MediaRecorder and saves it to Downloads. The recording is
-   split into parts every 30 min (bounded memory), after a reconnect, and when
-   the picture size changes, so every file stays valid. */
-const rec = { want: false, mr: null, part: 0, began: 0, partBegan: 0, size: '', timer: null };
-const REC_PART_MS = 30 * 60 * 1000;
+   the browser's MediaRecorder. Every second of video goes straight to DISK,
+   never piling up in memory, so recordings can be hours long:
+     - a folder you choose (Chrome / Edge on HTTPS pages or when viewer.html
+       is opened as a file): written directly into the video file;
+     - otherwise the browser's own disk storage (IndexedDB), saved to
+       Downloads when you stop. If the tab or computer crashes, the next
+       visit offers to save what was recorded.
+   One recording is always one file (see `comp` below). */
+const rec = { want: false, cur: null, began: 0, timer: null, dir: null };
+
+// ---- tiny IndexedDB layer (works on plain-HTTP pages too) ----
+let recDBp = null;
+function recDB() {
+  if (!recDBp) recDBp = new Promise((res, rej) => {
+    const r = indexedDB.open('remoteshare-rec', 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore('recs', { keyPath: 'id' });                    // one row per file
+      d.createObjectStore('chunks', { keyPath: ['rec', 'seq'] });         // its 1-second pieces
+      d.createObjectStore('kv');                                          // chosen folder etc.
+    };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  return recDBp;
+}
+async function idb(store, mode, op) {
+  const t = (await recDB()).transaction(store, mode);
+  const req = op(t.objectStore(store));
+  const done = new Promise((res, rej) => { t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error); });
+  const val = req ? await new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); }) : undefined;
+  await done;
+  return val;
+}
+const chunkRange = (id) => IDBKeyRange.bound([id, 0], [id, Infinity]);
+async function exportStored(id) {           // disk-backed pieces -> one file in Downloads
+  const meta = await idb('recs', 'readonly', s => s.get(id));
+  const rows = await idb('chunks', 'readonly', s => s.getAll(chunkRange(id)));
+  if (!meta || !rows.length) return 0;
+  const blob = new Blob(rows.map(r => r.blob), { type: meta.type });   // references, no copy in RAM
+  saveBlob(blob, meta.name);
+  await idb('recs', 'readwrite', s => s.put(Object.assign(meta, { saved: true, savedAt: Date.now() })));
+  setTimeout(() => dropStored(id), 10 * 60 * 1000);     // the download has long finished by then
+  return blob.size;
+}
+async function dropStored(id) {
+  try {
+    await idb('chunks', 'readwrite', s => s.delete(chunkRange(id)));
+    await idb('recs', 'readwrite', s => s.delete(id));
+  } catch (e) {}
+}
+
+// ---- where one file is written while recording ----
+async function openSink(name, type) {
+  if (rec.dir) {
+    const dir = rec.dir;
+    const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+    return {
+      where: dir.name,
+      write: (b) => w.write(b),
+      finish: () => w.close(),
+      discard: async () => { try { await w.abort(); } catch (e) {} try { await dir.removeEntry(name); } catch (e) {} },
+    };
+  }
+  const id = name + '#' + Date.now();
+  let seq = 0;
+  await idb('recs', 'readwrite', s => s.put({ id, name, type, host: target, at: Date.now(), saved: false }));
+  return {
+    where: 'Downloads',
+    write: (b) => idb('chunks', 'readwrite', s => s.put({ rec: id, seq: seq++, blob: b })),
+    finish: () => exportStored(id),
+    discard: () => dropStored(id),
+  };
+}
+
+// Chrome's MP4 recorder only hands over data at keyframes, which by default
+// come rarely: without this option a whole recording would sit in memory
+// until Stop. Detect support (the browser reads the option only if it knows it).
+const KEYFRAME_OPTION = (() => {
+  let known = false;
+  try { new MediaRecorder(new MediaStream(), { get videoKeyFrameIntervalDuration() { known = true; return 2000; } }); } catch (e) {}
+  return known;
+})();
 function recFormat(withAudio) {
-  const list = withAudio
-    ? [['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'mp4'], ['video/mp4;codecs=avc1,opus', 'mp4'], ['video/mp4', 'mp4'],
-       ['video/webm;codecs=vp9,opus', 'webm'], ['video/webm;codecs=vp8,opus', 'webm'], ['video/webm', 'webm']]
-    : [['video/mp4;codecs=avc1.42E01E', 'mp4'], ['video/mp4', 'mp4'], ['video/webm;codecs=vp9', 'webm'], ['video/webm', 'webm']];
+  const mp4 = withAudio
+    ? [['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'mp4'], ['video/mp4;codecs=avc1,opus', 'mp4'], ['video/mp4', 'mp4']]
+    : [['video/mp4;codecs=avc1.42E01E', 'mp4'], ['video/mp4', 'mp4']];
+  const webm = withAudio
+    ? [['video/webm;codecs=vp9,opus', 'webm'], ['video/webm;codecs=vp8,opus', 'webm'], ['video/webm', 'webm']]
+    : [['video/webm;codecs=vp9', 'webm'], ['video/webm', 'webm']];
+  // MP4 plays everywhere, but only streams to disk with frequent keyframes;
+  // WebM always writes every second.
+  const list = KEYFRAME_OPTION ? mp4.concat(webm) : webm.concat(mp4);
   for (const [type, ext] of list) { try { if (MediaRecorder.isTypeSupported(type)) return { type, ext }; } catch (e) {} }
   return { type: '', ext: 'webm' };
 }
@@ -911,58 +999,152 @@ function saveBlob(blob, name) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 120000);
+  setTimeout(() => URL.revokeObjectURL(a.href), 10 * 60 * 1000);
 }
 const fmtSize = (n) => n > 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB';
-function recPartStart() {
-  const src = video.srcObject;
-  if (!(src instanceof MediaStream) || !src.getVideoTracks().length) return false;
-  const tracks = $('recSound').checked ? src.getTracks() : src.getVideoTracks();
-  const stream = new MediaStream(tracks.filter(t => t.readyState === 'live'));
+
+/* One recording = one file, even across reconnects and picture-size changes:
+   the incoming picture is drawn onto a fixed-size canvas and the sound goes
+   through a WebAudio mixer, so the recorder only ever sees two tracks that
+   never change. On a reconnect the canvas and mixer are simply re-fed from
+   the new connection (the gap keeps the last picture). */
+const comp = {
+  canvas: null, ctx: null, vtrack: null, ac: null, dest: null, asrc: null, reader: null,
+  feed: 0, last: 0, beat: null,
+  start(w, h) {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = w; this.canvas.height = h;
+    this.ctx = this.canvas.getContext('2d', { alpha: false });
+    this.ctx.fillStyle = '#000'; this.ctx.fillRect(0, 0, w, h);
+    this.vtrack = this.canvas.captureStream(0).getVideoTracks()[0];
+    const AC = window.AudioContext || window.webkitAudioContext;
+    try { this.ac = new AC({ sampleRate: 48000 }); } catch (e) { this.ac = new AC(); }
+    this.dest = this.ac.createMediaStreamDestination();
+    this.ac.resume().catch(() => {});
+    // keep time running (repeat the last picture) while no frames arrive
+    this.beat = setInterval(() => { if (performance.now() - this.last > 900) this.push(); }, 1000);
+    return new MediaStream([this.vtrack, ...this.dest.stream.getAudioTracks()]);
+  },
+  push() { try { this.vtrack.requestFrame(); } catch (e) {} this.last = performance.now(); },
+  draw(src, sw, sh) {
+    const { ctx, canvas } = this;
+    if (!ctx || !sw || !sh) return;
+    const k = Math.min(canvas.width / sw, canvas.height / sh);
+    const w = Math.round(sw * k), h = Math.round(sh * k);
+    if (w !== canvas.width || h !== canvas.height) { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+    ctx.drawImage(src, (canvas.width - w) >> 1, (canvas.height - h) >> 1, w, h);
+    this.push();
+  },
+  attach(ms) {
+    if (!this.ctx || !(ms instanceof MediaStream)) return;
+    this.detach();
+    const feed = this.feed;
+    const vt = ms.getVideoTracks()[0];
+    if (vt && typeof MediaStreamTrackProcessor === 'function') {
+      // Chrome / Edge: every frame straight from the stream (keeps going in a background tab)
+      const reader = this.reader = new MediaStreamTrackProcessor({ track: vt }).readable.getReader();
+      (async () => {
+        for (;;) {
+          let r;
+          try { r = await reader.read(); } catch (e) { break; }
+          if (r.done) break;
+          if (feed === this.feed) this.draw(r.value, r.value.displayWidth, r.value.displayHeight);
+          r.value.close();
+          if (feed !== this.feed) break;
+        }
+      })();
+    } else if (vt) {
+      // Other browsers: copy what the video element shows
+      const tick = () => {
+        if (feed !== this.feed) return;
+        this.draw(video, video.videoWidth, video.videoHeight);
+        if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(tick); else setTimeout(tick, 33);
+      };
+      tick();
+    }
+    const at = ms.getAudioTracks()[0];
+    if (at && this.ac) {
+      try { this.asrc = this.ac.createMediaStreamSource(new MediaStream([at])); this.asrc.connect(this.dest); } catch (e) {}
+    }
+  },
+  detach() {
+    this.feed++;
+    if (this.reader) { this.reader.cancel().catch(() => {}); this.reader = null; }
+    if (this.asrc) { try { this.asrc.disconnect(); } catch (e) {} this.asrc = null; }
+  },
+  stop() {
+    this.detach(); clearInterval(this.beat);
+    if (this.vtrack) this.vtrack.stop();
+    if (this.ac) this.ac.close().catch(() => {});
+    Object.assign(this, { canvas: null, ctx: null, vtrack: null, ac: null, dest: null });
+  },
+};
+
+function recFailed(r, e) {
+  if (r.failed) return;
+  r.failed = true;
+  const full = e && (e.name === 'QuotaExceededError' || /quota|space/i.test(String(e.message)));
+  toast(full ? 'The disk is full: recording stopped and what was recorded is being saved.'
+             : 'Recording problem: ' + ((e && e.message) || e) + '. Recording stopped.');
+  if (rec.want) recStop();
+}
+async function recStart() {
+  if (phase !== 'connected' || rec.want) return;
+  if (rec.dir) {                      // this click lets us (re)gain access to the folder
+    let ok = false;
+    try { ok = (await rec.dir.queryPermission({ mode: 'readwrite' })) === 'granted' || (await rec.dir.requestPermission({ mode: 'readwrite' })) === 'granted'; } catch (e) {}
+    if (!ok) { rec.dir = null; recUI(); toast('No access to that folder: saving to Downloads instead.'); }
+  }
+  // The file's picture size = what is showing now (later changes are scaled to fit).
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720, k = Math.min(1, 2560 / vw);
+  const W = Math.max(2, Math.round(vw * k / 2) * 2), H = Math.max(2, Math.round(vh * k / 2) * 2);
+  const all = comp.start(W, H);
+  comp.attach(video.srcObject);
+  const stream = $('recSound').checked ? all : new MediaStream(all.getVideoTracks());
   const { type, ext } = recFormat(stream.getAudioTracks().length > 0);
   let mr;
   try {
-    mr = new MediaRecorder(stream, Object.assign({ videoBitsPerSecond: 4000000, audioBitsPerSecond: 128000 }, type ? { mimeType: type } : {}));
-  } catch (e) { toast('This browser can’t record video.'); return false; }
-  const chunks = [], when = new Date();
-  mr.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
-  mr.onstop = () => {
-    if (!chunks.length) return;
-    const blob = new Blob(chunks, { type: (mr.mimeType || type || 'video/webm').split(';')[0] });
-    if (blob.size < 4096) return;                   // nothing worth keeping
-    const n = ++rec.part;                           // numbered by files actually saved
-    saveBlob(blob, fileName(when, n > 1 ? '_part' + n : '', ext));
-    toast('Recording saved to Downloads (' + fmtSize(blob.size) + ')');
+    mr = new MediaRecorder(stream, Object.assign({ videoBitsPerSecond: 4000000, audioBitsPerSecond: 128000 },
+      KEYFRAME_OPTION ? { videoKeyFrameIntervalDuration: 2000 } : {},   // data reaches disk every ~2 s
+      type ? { mimeType: type } : {}));
+  } catch (e) { comp.stop(); toast('This browser can’t record video.'); return; }
+  const name = fileName(new Date(), '', ext);
+  const r = { mr, name, bytes: 0, failed: false, sink: null, chain: null };
+  r.chain = openSink(name, (type || 'video/webm').split(';')[0]).then((s) => { r.sink = s; }).catch((e) => recFailed(r, e));
+  const step = (fn) => { r.chain = r.chain.then(() => r.sink && fn(r.sink)).catch((e) => recFailed(r, e)); };  // disk writes in order
+  mr.ondataavailable = (e) => {
+    if (!e.data || !e.data.size) return;
+    const b = e.data;
+    step(async (sink) => { if (!r.failed) { await sink.write(b); r.bytes += b.size; } });
   };
-  mr.onerror = (e) => { toast('Recording stopped: ' + ((e.error && e.error.message) || 'error')); recPartEnd(); };
-  mr.start(1000);                                   // 1 s chunks: little lost on a crash
-  rec.mr = mr; rec.partBegan = performance.now(); rec.size = video.videoWidth + 'x' + video.videoHeight;
-  return true;
-}
-function recPartEnd() {
-  const mr = rec.mr; rec.mr = null;
-  if (mr && mr.state !== 'inactive') { try { mr.stop(); } catch (e) {} }
-}
-function recStart() {
-  if (phase !== 'connected' || rec.want) return;
-  rec.part = 0;
-  if (!recPartStart()) return;
-  rec.want = true; rec.began = performance.now();
+  mr.onstop = () => {
+    comp.stop();
+    step(async (sink) => {
+      if (r.bytes < 4096) { await sink.discard(); return; }      // nothing worth keeping
+      await sink.finish();
+      toast('Recording saved to ' + sink.where + ': ' + name + ' (' + fmtSize(r.bytes) + ')');
+    });
+  };
+  mr.onerror = (e) => { toast('Recording stopped: ' + ((e.error && e.error.message) || 'error')); recStop(); };
+  mr.start(1000);
+  rec.cur = r; rec.want = true; rec.began = performance.now();
   rec.timer = setInterval(recTick, 500);
   sendCtl({ t: 'rec', on: true });
   recUI(); closeAll(); video.focus();
 }
 function recStop() {
   if (!rec.want) return;
-  rec.want = false; clearInterval(rec.timer); recPartEnd();
+  rec.want = false; clearInterval(rec.timer);
+  const r = rec.cur; rec.cur = null;
+  if (r && r.mr.state !== 'inactive') { try { r.mr.stop(); } catch (e) { comp.stop(); } } else comp.stop();
   sendCtl({ t: 'rec', on: false });
   recUI();
 }
 function recTick() {
   const s = Math.floor((performance.now() - rec.began) / 1000), p = (n) => String(n).padStart(2, '0');
   $('recTime').textContent = (s >= 3600 ? Math.floor(s / 3600) + ':' : '') + p(Math.floor(s / 60) % 60) + ':' + p(s % 60);
-  if (rec.mr && performance.now() - rec.partBegan > REC_PART_MS) { recPartEnd(); recPartStart(); }
 }
+const canPickFolder = () => typeof window.showDirectoryPicker === 'function';
 function recUI() {
   const on = rec.want;
   $('recBadge').classList.toggle('hide', !on);
@@ -970,10 +1152,45 @@ function recUI() {
   $('recGo').textContent = on ? '■ Stop and save' : '● Start recording';
   $('recGo').classList.toggle('stop', on);
   $('recSound').disabled = on;
+  $('recWhereBtn').disabled = on;
   if (on) recTick();
+  $('recWhere').textContent = rec.dir ? rec.dir.name : 'Downloads';
+  $('recWhereBtn').textContent = rec.dir ? 'Use Downloads' : 'Choose folder…';
+  $('recWhereBtn').style.display = rec.dir || canPickFolder() ? '' : 'none';
   const f = typeof MediaRecorder !== 'undefined' ? recFormat($('recSound').checked) : null;
   $('recHint').textContent = !f ? 'This browser can’t record.'
-    : 'Saved to your Downloads as ' + f.ext.toUpperCase() + '. Long recordings are saved in 30-minute parts.';
+    : f.ext.toUpperCase() + ', written to disk as it records, so it can be as long as you like.'
+      + (rec.dir ? '' : canPickFolder() ? '' : ' (To pick a folder, open the viewer over HTTPS or as a local file.)');
+}
+async function chooseRecFolder() {
+  if (rec.dir) { rec.dir = null; try { await idb('kv', 'readwrite', s => s.delete('dir')); } catch (e) {} recUI(); return; }
+  if (!canPickFolder()) return;
+  try {
+    rec.dir = await window.showDirectoryPicker({ id: 'remoteshare-recordings', mode: 'readwrite', startIn: 'videos' });
+    try { await idb('kv', 'readwrite', s => s.put(rec.dir, 'dir')); } catch (e) {}   // remembered next time
+  } catch (e) { /* cancelled */ }
+  recUI();
+}
+async function recRestore() {
+  // The folder chosen last time (access is re-confirmed when recording starts).
+  try { const d = await idb('kv', 'readonly', s => s.get('dir')); if (d && canPickFolder()) rec.dir = d; } catch (e) {}
+  recUI();
+  // Recordings cut short by a crash or a closed tab: offer to save them.
+  let rows = [];
+  try { rows = await idb('recs', 'readonly', s => s.getAll()); } catch (e) { return; }
+  const now = Date.now();
+  for (const r of rows) if (r.saved && now - (r.savedAt || 0) > 10 * 60 * 1000) dropStored(r.id);   // old leftovers
+  const lost = rows.filter(r => !r.saved);
+  if (!lost.length) return;
+  let bytes = 0;
+  for (const r of lost) {
+    try { (await idb('chunks', 'readonly', s => s.getAll(chunkRange(r.id)))).forEach(c => { bytes += c.blob.size; }); } catch (e) {}
+  }
+  if (!bytes) { lost.forEach(r => dropStored(r.id)); return; }
+  toast(`An unfinished recording was found (${lost.length} file${lost.length > 1 ? 's' : ''}, ${fmtSize(bytes)}).`, [
+    ['Save it', async () => { for (const r of lost) await exportStored(r.id); toast('Saved to Downloads'); }],
+    ['Discard', () => lost.forEach(r => dropStored(r.id))],
+  ], null, { sticky: true });
 }
 function snapshot() {
   const w = video.videoWidth, h = video.videoHeight;
@@ -983,13 +1200,6 @@ function snapshot() {
   c.toBlob((b) => { if (b) { saveBlob(b, fileName(new Date(), '', 'png')); toast('Screenshot saved to Downloads'); } }, 'image/png');
   closeAll(); video.focus();
 }
-// A new picture size (screen switch, quality change) starts a new part.
-video.addEventListener('resize', () => {
-  if (!rec.mr || !video.videoWidth) return;
-  const now = video.videoWidth + 'x' + video.videoHeight;
-  if (rec.size === '0x0') { rec.size = now; return; }   // part began before the first frame
-  if (rec.size !== now) { recPartEnd(); recPartStart(); }
-});
 window.addEventListener('beforeunload', (e) => { if (rec.want) { e.preventDefault(); e.returnValue = ''; } });
 window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });   // back/forward cache
 function setControlUI() {
@@ -1293,6 +1503,7 @@ $('recGo').addEventListener('click', () => { if (rec.want) recStop(); else if (p
 $('recBadge').addEventListener('click', recStop);
 $('recSound').addEventListener('change', recUI);
 $('snapGo').addEventListener('click', snapshot);
+$('recWhereBtn').addEventListener('click', chooseRecFolder);
 $('btnKbd').addEventListener('click', () => { const o = $('osk').classList.toggle('show'); $('btnKbd').classList.toggle('on', o); });
 $('btnForget').addEventListener('click', () => { if (target) { store.set('key.' + target, null); } closeAll(); key = null; teardown(); phase = 'idle'; showCard(true, 'Saved password removed.'); });
 $('btnSwitch').addEventListener('click', () => { closeAll(); showCard(false); });
@@ -1458,6 +1669,7 @@ const fmtRate = (kbps) => kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : kb
 (async function init() {
   buildHotkeys(); buildOSK(); updateAudioBtn(); setControlUI();
   toggleStats(store.get('stats') === '1');
+  recRestore();                       // chosen folder + any recording cut short last time
   RELAY = await chooseRelay();
   if (!RELAY) { setStatus('Relay not set', 'bad'); showCard(false); openRelayForm(''); return; }
   if (mixedContent(RELAY)) {

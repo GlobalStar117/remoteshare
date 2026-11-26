@@ -124,6 +124,18 @@ async def favicon(request):
     return web.Response(status=204)
 
 
+async def close_all(app):
+    """On Ctrl-C / service stop: close every connection ourselves first, so
+    aiohttp doesn't have to cancel the open WebSocket handlers (that produced
+    a scary-looking but harmless traceback on exit). Hosts and viewers simply
+    reconnect when the relay is back."""
+    for ws in [h["ws"] for h in HOSTS.values()] + list(VIEWERS.values()):
+        try:
+            await ws.close(code=1001, message=b"relay shutting down")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 # ---- WebSocket signalling --------------------------------------------------
 async def ws_handler(request):
     ws = web.WebSocketResponse(heartbeat=20, max_msg_size=MAX_MSG)
@@ -233,12 +245,15 @@ def main():
     app.router.add_get("/config", config)
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/favicon.ico", favicon)
-    http, wsp = ("https", "wss") if ssl_ctx else ("http", "ws")
+    app.on_shutdown.append(close_all)
+    http, wsp =("https", "wss") if ssl_ctx else ("http", "ws")
     log("%s://%s:%d/   (open this in a browser)" % (http, ARGS.host, ARGS.port))
     log("hosts connect to  %s://<this-host>:%d/ws" % (wsp, ARGS.port))
     shown = ice_config()["iceServers"]
     log("ICE:", [s["urls"] for s in shown])
-    web.run_app(app, host=ARGS.host, port=ARGS.port, ssl_context=ssl_ctx, print=None)
+    web.run_app(app, host=ARGS.host, port=ARGS.port, ssl_context=ssl_ctx, print=None,
+                shutdown_timeout=3)
+    log("stopped")
 
 
 if __name__ == "__main__":

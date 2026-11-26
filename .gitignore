@@ -21,3 +21,7 @@ host.err
 *.swp
 .idea/
 .vscode/
+
+# Relay service (server side)
+.venv-relay/
+relay-run.sh

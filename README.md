@@ -20,11 +20,20 @@ many hosts (Mac and Windows side by side) and many viewers.
 ## Quick start
 
 ### 1. Relay (once, on the VPS)
+Copy `relay.py`, `viewer.html` and `install-relay-service.sh` to a folder on the
+server, then run this in that folder:
 ```bash
-pip install aiohttp
-python relay.py --port 8080                       # add --turn ... for strict NAT (see below)
+sudo bash install-relay-service.sh --turn turn:<server-ip>:3478 --turn-user USER --turn-pass PASS
 ```
-Port 8080 must be open in the firewall / security group.
+This installs the relay as a service, so it keeps running after you log out,
+starts at boot and restarts itself if it stops. Leave out the `--turn…` flags if
+you have no TURN server. Port 8080 must be open in the firewall / security
+group.
+- **Logs:** `journalctl -u remoteshare-relay -f`
+- **Restart:** `sudo systemctl restart remoteshare-relay`, needed after
+  replacing `relay.py`. A new `viewer.html` needs no restart.
+- **Quick test without the service:** `pip install aiohttp && python3 relay.py`
+  (stops when you log out)
 
 ### 2. Host on macOS
 Double-click **`start-host.command`**. The first run creates `.venv` and installs
@@ -121,12 +130,24 @@ The relay's own page also becomes `https://remote.example.com/`.
   browser sometimes needs one click: a "Copy here" button appears.
 - **Quality (Settings):** *Balanced*, *Sharp text* (up to 2560 px), or *Fast &
   smooth* (1280 px, for slow networks).
-- **Record (⏺):** records what you see and hear of the host and saves it to
-  your Downloads: MP4 in Chrome, Edge and Safari, WebM in Firefox. Sound is
-  included unless you untick it.
-  - A red **● REC** timer shows while recording. Click it to stop and save.
-  - Long recordings are saved in 30-minute parts. A reconnect or a screen-size
-    change also starts a new part, so every file plays on its own.
+- **Record (⏺):** records what you see and hear of the host: MP4 in Chrome,
+  Edge and Safari, WebM in Firefox. Sound is included unless you untick it.
+  - A red **● REC** timer shows while recording. Click it to stop.
+  - **Written to disk as it records**, never piled up in memory, so recordings
+    can be hours long.
+    - *Save to: Downloads* (default): every couple of seconds the new video goes
+      into the browser's own disk storage, and on Stop it's saved to your
+      Downloads folder.
+    - *Choose folder…* (Chrome / Edge, when the viewer is opened over HTTPS or
+      as a local file): written straight into the video file in that folder.
+      Plain-HTTP pages don't allow this, so the option is hidden there.
+  - If the tab, browser or computer crashes mid-recording, the next visit offers
+    **Save it / Discard** for what was recorded (all but the last few seconds).
+  - **One recording = one file**, even if the connection drops and comes back
+    or the picture size changes. During a reconnect the file keeps the last
+    picture, and later size changes are scaled to fit the size it started with.
+    In Chrome/Edge it keeps recording properly while the tab is in the
+    background.
   - The browser warns you before closing the tab mid-recording.
   - The host's log notes when a viewer starts or stops recording.
   - The same panel has **Save a screenshot** (PNG).
