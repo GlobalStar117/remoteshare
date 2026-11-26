@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
 <title>RemoteShare</title>
 <style>
   :root {
@@ -16,54 +17,102 @@
   body {
     display: flex; flex-direction: column; overflow: hidden; background: var(--bg);
     color: var(--txt); font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    user-select: none;
+    user-select: none; -webkit-user-select: none;
   }
+  button { font: inherit; }
 
   /* ---- top bar ---- */
   #bar {
-    flex: none; height: 46px; display: flex; align-items: center; gap: 10px;
-    padding: 0 10px; background: var(--panel); border-bottom: 1px solid var(--line); z-index: 30;
+    flex: none; height: 46px; display: flex; align-items: center; gap: 8px;
+    padding: 0 10px; padding-top: env(safe-area-inset-top);
+    background: var(--panel); border-bottom: 1px solid var(--line); z-index: 30;
   }
   #state { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  #dot { width: 10px; height: 10px; border-radius: 50%; background: var(--amber); flex: none;
-         box-shadow: 0 0 0 0 rgba(63,185,80,.5); }
+  #dot { width: 10px; height: 10px; border-radius: 50%; background: var(--amber); flex: none; }
   #dot.on { background: var(--green); animation: pulse 2s infinite; }
   #dot.bad { background: var(--red); }
   @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(63,185,80,.45);} 70%{ box-shadow:0 0 0 7px rgba(63,185,80,0);} 100%{box-shadow:0 0 0 0 rgba(63,185,80,0);} }
   #status { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #stats { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap;
-           margin-left: 6px; font-size: 12px; }
+  #hostBtn { background: transparent; border: 1px solid var(--line); color: var(--txt); border-radius: 7px;
+             padding: 3px 8px; cursor: pointer; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+  #hostBtn:hover { background: var(--key); }
+  #hostBtn.hide { display: none; }
+  .badge { font-size: 11px; color: var(--amber); border: 1px solid rgba(214,165,33,.5); border-radius: 6px; padding: 1px 6px; white-space: nowrap; }
+  .badge.hide { display: none; }
+  #stats { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: 4px; font-size: 12px; }
   #stats.hide { display: none; }
   .spacer { margin-left: auto; }
-  #tools { display: flex; align-items: center; gap: 6px; }
+  #tools { display: flex; align-items: center; gap: 4px; }
+  #monSel { background: var(--key); color: var(--txt); border: 1px solid var(--line); border-radius: 7px; height: 30px; padding: 0 6px; }
+  #monSel.hide { display: none; }
 
   .btn {
     width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center;
     background: transparent; border: 1px solid transparent; border-radius: 8px; color: var(--muted);
-    cursor: pointer; transition: background .12s, color .12s, border-color .12s;
+    cursor: pointer; transition: background .12s, color .12s, border-color .12s; padding: 0;
   }
   .btn:hover { background: var(--key); color: var(--txt); }
   .btn.on { background: rgba(76,141,255,.16); border-color: rgba(76,141,255,.5); color: #cfe0ff; }
+  .btn.warn { color: var(--amber); }
   .btn svg { width: 18px; height: 18px; display: block; }
 
   /* ---- stage / video ---- */
-  #stage { position: relative; flex: 1 1 auto; min-height: 0; background: var(--bg); }
-  video { width: 100%; height: 100%; object-fit: contain; display: block; background: var(--bg); outline: none; }
-  #overlay {
+  #stage { position: relative; flex: 1 1 auto; min-height: 0; background: var(--bg); touch-action: none; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; background: var(--bg); outline: none; touch-action: none; }
+  #rc { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%;
+        border: 2px solid #fff; background: rgba(76,141,255,.7); box-shadow: 0 0 0 1px rgba(0,0,0,.6);
+        pointer-events: none; display: none; z-index: 5; }
+  .layer {
     position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
-    justify-content: center; gap: 12px; text-align: center; pointer-events: none; padding: 20px;
+    justify-content: center; gap: 12px; text-align: center; padding: 20px; z-index: 10;
+    background: rgba(13,14,17,.82);
   }
-  #overlay.hidden { display: none; }
+  .layer.hidden { display: none; }
+  #overlay { pointer-events: none; }
   #spin { width: 34px; height: 34px; border: 3px solid var(--line); border-top-color: var(--accent);
           border-radius: 50%; animation: spin 1s linear infinite; }
   #overlay.err #spin { display: none; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  #overlay h1 { font-size: 18px; font-weight: 650; margin: 0; }
-  #overlay p { margin: 0; color: var(--muted); max-width: 320px; }
+  .layer h1 { font-size: 18px; font-weight: 650; margin: 0; }
+  .layer p { margin: 0; color: var(--muted); max-width: 360px; }
+
+  /* ---- connect card ---- */
+  .card { width: min(380px, 100%); background: var(--panel2); border: 1px solid var(--line); border-radius: 14px;
+          padding: 18px; text-align: left; box-shadow: 0 16px 40px rgba(0,0,0,.5); position: relative; }
+  .card h1 { margin-bottom: 4px; }
+  .card .sub { color: var(--muted); margin: 0 0 12px; }
+  .close { position: absolute; top: 10px; right: 10px; }
+  #hostList { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  #hostList:empty { display: none; }
+  .hrow { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; background: var(--key);
+          border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; color: var(--txt); cursor: pointer; }
+  .hrow:hover { background: var(--key-h); }
+  .hrow.sel { border-color: rgba(76,141,255,.7); background: rgba(76,141,255,.12); }
+  .hrow .os { color: var(--muted); font-size: 11px; margin-left: auto; }
+  .hrow .live { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex: none; }
+  #noHosts { color: var(--muted); background: var(--bg); border: 1px dashed var(--line); border-radius: 9px; padding: 12px; margin-bottom: 12px; }
+  #noHosts.hide, #pwForm.hide, #relayForm.hide { display: none; }
+  .relayrow { display: flex; align-items: center; gap: 8px; margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+  .linkish { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font-size: 11px; }
+  #relayForm { margin-top: 8px; }
+  #relayErr { color: var(--amber); font-size: 12px; min-height: 16px; margin-top: 6px; }
+  label.lbl { display: block; color: var(--muted); font-size: 12px; margin-bottom: 5px; }
+  input.txt { width: 100%; height: 38px; background: var(--bg); color: var(--txt); border: 1px solid var(--line);
+              border-radius: 8px; padding: 0 10px; font: inherit; font-size: 15px; user-select: text; -webkit-user-select: text; }
+  input.txt:focus { outline: none; border-color: var(--accent); }
+  .chk { display: flex; align-items: center; gap: 7px; color: var(--muted); margin-top: 9px; cursor: pointer; }
+  #pwErr { color: var(--red); min-height: 18px; margin-top: 6px; font-size: 12px; }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .row .hint { color: var(--muted); font-size: 11px; }
+  .send { margin-left: auto; background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+          padding: 9px 16px; font-weight: 600; cursor: pointer; }
+  .send:hover { filter: brightness(1.08); }
+  .send:disabled { opacity: .6; cursor: default; }
+  .hint { color: var(--muted); font-size: 11px; }
 
   /* ---- popovers ---- */
   .pop {
-    position: absolute; top: 52px; right: 8px; width: min(320px, calc(100vw - 16px));
+    position: absolute; top: 52px; right: 8px; width: min(330px, calc(100vw - 16px));
     background: var(--panel2); border: 1px solid var(--line); border-radius: 12px;
     box-shadow: 0 16px 40px rgba(0,0,0,.5); padding: 10px; z-index: 40; display: none;
   }
@@ -79,14 +128,14 @@
   .hk b { font-size: 13px; }
   .hk span { color: var(--muted); font-size: 11px; }
   textarea#typebox {
-    width: 100%; height: 86px; resize: none; background: var(--bg); color: var(--txt);
-    border: 1px solid var(--line); border-radius: 8px; padding: 8px; font: inherit; user-select: text;
+    width: 100%; height: 96px; resize: none; background: var(--bg); color: var(--txt);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px; font: inherit; user-select: text; -webkit-user-select: text;
   }
-  .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
-  .row .hint { color: var(--muted); font-size: 11px; }
-  .send { margin-left: auto; background: var(--accent); color: #fff; border: 0; border-radius: 8px;
-          padding: 8px 14px; font: inherit; font-weight: 600; cursor: pointer; }
-  .send:hover { filter: brightness(1.08); }
+  .setrow { display: flex; gap: 9px; align-items: flex-start; padding: 7px 4px; cursor: pointer; }
+  .setrow input { margin-top: 2px; }
+  .setrow small { display: block; color: var(--muted); }
+  .linkbtn { background: var(--key); border: 1px solid var(--line); color: var(--txt); border-radius: 8px; padding: 7px 10px; cursor: pointer; width: 100%; margin-top: 6px; }
+  .linkbtn:hover { background: var(--key-h); }
 
   /* ---- on-screen keyboard ---- */
   #osk { flex: none; background: var(--panel); border-top: 1px solid var(--line);
@@ -98,17 +147,19 @@
     flex: 1 1 0; min-width: 0; height: 38px; display: flex; align-items: center; justify-content: center;
     background: var(--key); border: 1px solid var(--line); border-radius: 7px; color: var(--txt);
     font-size: 13px; cursor: pointer; user-select: none; transition: background .08s, transform .04s;
+    white-space: nowrap; overflow: hidden;
   }
   .key:hover { background: var(--key-h); }
   .key:active { transform: translateY(1px); background: #343842; }
   .key.wide { flex-grow: 1.7; }
-  .key.space { flex-grow: 7; }
+  .key.space { flex-grow: 6; }
   .key.fn { height: 30px; font-size: 11px; color: var(--muted); }
   .key.mod.on { background: rgba(76,141,255,.22); border-color: rgba(76,141,255,.6); color: #dbe7ff; }
   @media (max-width: 680px) {
-    #stats { display: none; }
+    #stats, #hostBtn { display: none; }
     .key { height: 34px; font-size: 12px; }
     #osk .fnrow { display: none; }
+    .btn { width: 30px; }
   }
 </style>
 </head>
@@ -118,22 +169,31 @@
       <span id="dot"></span>
       <span id="status">Connecting…</span>
     </div>
-    <span id="stats"></span>
+    <button id="hostBtn" class="hide nofocus" title="Switch host"></button>
+    <span id="viewOnly" class="badge hide">View only</span>
+    <span id="stats" class="hide"></span>
     <div class="spacer"></div>
     <div id="tools">
-      <button class="btn" id="btnKbd"  title="On-screen keyboard">
+      <select id="monSel" class="hide" title="Screen to show"></select>
+      <button class="btn nofocus" id="btnAudio" title="Sound">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path id="waves" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/><path id="mute" d="M17 9l5 6M22 9l-5 6" style="display:none"/></svg>
+      </button>
+      <button class="btn nofocus" id="btnKbd"  title="On-screen keyboard">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h0M10 9h0M14 9h0M18 9h0M6 13h0M18 13h0M8 16h8" stroke-linecap="round"/></svg>
       </button>
-      <button class="btn" id="btnHot"  title="Shortcuts / hotkeys">
+      <button class="btn nofocus" id="btnHot"  title="Shortcuts">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg>
       </button>
-      <button class="btn" id="btnType" title="Type / paste text">
+      <button class="btn nofocus" id="btnType" title="Type / paste text">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7V5h16v2M9 19h6M12 5v14"/></svg>
       </button>
-      <button class="btn" id="btnStats" title="Toggle stats">
+      <button class="btn nofocus" id="btnSet" title="Settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+      </button>
+      <button class="btn nofocus" id="btnStats" title="Connection stats">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
       </button>
-      <button class="btn" id="btnFull" title="Fullscreen">
+      <button class="btn nofocus" id="btnFull" title="Fullscreen">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5"/></svg>
       </button>
     </div>
@@ -141,276 +201,867 @@
 
   <div id="stage">
     <video id="video" autoplay playsinline tabindex="0"></video>
-    <div id="overlay"><div id="spin"></div><h1>Connecting…</h1><p>Waiting for the host to come online.</p></div>
+    <div id="rc"></div>
+    <div id="overlay" class="layer"><div id="spin"></div><h1>Connecting…</h1><p>Reaching the relay.</p></div>
+    <div id="connect" class="layer hidden">
+      <div class="card">
+        <button class="btn close nofocus hide" id="cardClose" title="Back to the session" style="display:none">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+        <h1>RemoteShare</h1>
+        <p class="sub" id="cardSub">Pick the computer to connect to.</p>
+        <div id="hostList"></div>
+        <div id="noHosts" class="hide">No computers are online. Start <b>host.py</b> (or the start-host launcher) on the computer you want to reach; it shows up here by itself.</div>
+        <form id="pwForm" class="hide" autocomplete="on">
+          <input type="text" name="username" id="pwUser" autocomplete="username" hidden>
+          <label class="lbl" for="pw">Password for <b id="pwHost"></b></label>
+          <input class="txt" id="pw" name="password" type="password" autocomplete="current-password"
+                 autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="e.g. abcd-efgh-jkmn">
+          <label class="chk"><input type="checkbox" id="remember" checked> Remember on this device</label>
+          <div id="pwErr"></div>
+          <div class="row">
+            <span class="hint">It’s shown in the host’s window when it starts.</span>
+            <button class="send" id="pwGo" type="submit">Connect</button>
+          </div>
+        </form>
+        <div class="relayrow">
+          <span class="hint">Relay: <b id="relayName"></b></span>
+          <button type="button" class="linkish" id="relayEdit">Change</button>
+        </div>
+        <form id="relayForm" class="hide">
+          <label class="lbl" for="relayIn">Relay address (leave empty for the default)</label>
+          <div class="row" style="margin-top:0">
+            <input class="txt" id="relayIn" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="e.g. 203.0.113.5:8080">
+            <button class="send" id="relayGo" type="submit">Use</button>
+          </div>
+          <div id="relayErr"></div>
+        </form>
+      </div>
+    </div>
   </div>
 
-  <!-- hotkeys popover -->
   <div class="pop" id="popHot">
-    <h3>Send a shortcut to the host</h3>
+    <h3 id="hotTitle">Send a shortcut</h3>
     <div class="hkgrid" id="hkgrid"></div>
   </div>
 
-  <!-- type text popover -->
   <div class="pop" id="popType">
     <h3>Type text on the host</h3>
     <textarea id="typebox" placeholder="Type or paste text, then Send…" spellcheck="false"></textarea>
     <div class="row">
-      <span class="hint">Sends keystrokes (US layout).</span>
+      <span class="hint">Any language / symbols; typed at the host's cursor.</span>
       <button class="send" id="sendText">Send</button>
     </div>
   </div>
 
-  <!-- on-screen keyboard -->
+  <div class="pop" id="popSet">
+    <h3>Settings</h3>
+    <label class="setrow"><input type="checkbox" id="optSwap">
+      <span>Swap ⌘ and Ctrl<small id="swapHint">So Copy/Paste use the shortcut you're used to when the two computers run different systems.</small></span></label>
+    <label class="setrow"><input type="checkbox" id="optStats">
+      <span>Show connection stats<small>Resolution, frame rate, bitrate, round-trip, route.</small></span></label>
+    <button class="linkbtn" id="btnForget">Forget saved password for this host</button>
+    <button class="linkbtn" id="btnSwitch">Switch host…</button>
+    <button class="linkbtn" id="btnRelay">Change relay…</button>
+  </div>
+
   <div id="osk"></div>
 
 <script>
-const video = document.getElementById('video');
-const dot = document.getElementById('dot');
-const statusEl = document.getElementById('status');
-const statsEl = document.getElementById('stats');
-const overlay = document.getElementById('overlay');
-
-let pc = null, dc = null, ws = null;
-let ICE = [{ urls: 'stun:stun.l.google.com:19302' }];   // overwritten from /config
+'use strict';
+/* =====================================================================
+   SHA-256 / HMAC / PBKDF2 in plain JS. crypto.subtle only exists on HTTPS
+   pages, and the relay is usually plain HTTP, so we can't rely on it.
+   ===================================================================== */
+const SHA_K = new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+const SHA_W = new Uint32Array(64);
+function shaInit() { return new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]); }
+function shaBlock(H, b, o) {
+  const W = SHA_W;
+  for (let i = 0; i < 16; i++, o += 4) W[i] = (b[o] << 24) | (b[o+1] << 16) | (b[o+2] << 8) | b[o+3];
+  for (let i = 16; i < 64; i++) {
+    const x = W[i-15], y = W[i-2];
+    const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+    const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+    W[i] = (W[i-16] + s0 + W[i-7] + s1) | 0;
+  }
+  let a = H[0], c1 = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+  for (let i = 0; i < 64; i++) {
+    const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+    const t1 = (h + S1 + ((e & f) ^ (~e & g)) + SHA_K[i] + W[i]) | 0;
+    const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+    const t2 = (S0 + ((a & c1) ^ (a & c) ^ (c1 & c))) | 0;
+    h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = c1; c1 = a; a = (t1 + t2) | 0;
+  }
+  H[0] += a; H[1] += c1; H[2] += c; H[3] += d; H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+}
+// Hash `bytes`, optionally continuing from state H0 that already absorbed `pre` bytes.
+function shaRun(bytes, H0, pre) {
+  const H = H0 ? H0.slice() : shaInit();
+  const n = bytes.length, total = (pre || 0) + n;
+  const padded = ((n + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(padded);
+  buf.set(bytes); buf[n] = 0x80;
+  const bits = total * 8, hi = Math.floor(bits / 4294967296), lo = bits >>> 0;
+  buf[padded-8] = hi >>> 24; buf[padded-7] = hi >>> 16; buf[padded-6] = hi >>> 8; buf[padded-5] = hi;
+  buf[padded-4] = lo >>> 24; buf[padded-3] = lo >>> 16; buf[padded-2] = lo >>> 8; buf[padded-1] = lo;
+  for (let o = 0; o < padded; o += 64) shaBlock(H, buf, o);
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 8; i++) { out[4*i] = H[i] >>> 24; out[4*i+1] = H[i] >>> 16; out[4*i+2] = H[i] >>> 8; out[4*i+3] = H[i]; }
+  return out;
+}
+const utf8 = (s) => new TextEncoder().encode(s);
+const toHex = (b) => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+const fromHex = (s) => new Uint8Array((s.match(/../g) || []).map(x => parseInt(x, 16)));
+function hmacPrep(key) {
+  if (key.length > 64) key = shaRun(key);
+  const ip = new Uint8Array(64).fill(0x36), op = new Uint8Array(64).fill(0x5c);
+  for (let i = 0; i < key.length; i++) { ip[i] ^= key[i]; op[i] ^= key[i]; }
+  const IH = shaInit(); shaBlock(IH, ip, 0);
+  const OH = shaInit(); shaBlock(OH, op, 0);
+  return { IH, OH };
+}
+function hmacWith(p, msg) { return shaRun(shaRun(msg, p.IH, 64), p.OH, 64); }
+function hmacHex(key, str) { return toHex(hmacWith(hmacPrep(key), utf8(str))); }
+function pbkdf2(password, salt, iterations) {           // 32-byte output = one block
+  const p = hmacPrep(utf8(password));
+  const s = utf8(salt), s1 = new Uint8Array(s.length + 4);
+  s1.set(s); s1[s.length + 3] = 1;
+  let u = hmacWith(p, s1); const out = u.slice();
+  for (let i = 1; i < iterations; i++) { u = hmacWith(p, u); for (let j = 0; j < 32; j++) out[j] ^= u[j]; }
+  return out;
+}
+const PBKDF2_ITERATIONS = 150000;   // must match host.py
+const deriveKey = (password, host) => pbkdf2(password.trim(), 'remoteshare:v1:' + host, PBKDF2_ITERATIONS);
+if (typeof window === 'undefined') { module.exports = { shaRun, hmacHex, pbkdf2, deriveKey, toHex, utf8 }; }
+</script>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const video = $('video'), dot = $('dot'), statusEl = $('status'), statsEl = $('stats');
+const overlay = $('overlay'), connectLayer = $('connect');
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const VIEWER_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent);
+const store = {
+  get(k) { try { return localStorage.getItem('rs.' + k); } catch (e) { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem('rs.' + k) : localStorage.setItem('rs.' + k, v); } catch (e) {} },
+};
 
+/* ---------------- relay address ----------------
+   Served by relay.py, the relay is simply this same site. Hosted anywhere else
+   (another web server, your own domain, or opened as a file), the page uses:
+   ?relay=host:port in the link  >  the address saved via "Change"  >  DEFAULT_RELAY. */
+const DEFAULT_RELAY = 'http://43.224.182.175:8080';
+let RELAY = '';                                     // e.g. http://203.0.113.5:8080
+function normRelay(s) {
+  s = String(s || '').trim();
+  if (!s) return '';
+  if (!/^[a-z]+:\/\//i.test(s)) s = (location.protocol === 'https:' ? 'https://' : 'http://') + s;
+  try { const u = new URL(s.replace(/^ws(s?):/i, 'http$1:')); return /^https?:$/.test(u.protocol) ? u.origin : ''; }
+  catch (e) { return ''; }
+}
+const relayLabel = () => RELAY.replace(/^https?:\/\//, '');
+const relayParam = () => (normRelay(relayLabel()) === RELAY ? relayLabel() : RELAY);
+const mixedContent = (base) => location.protocol === 'https:' && /^http:/i.test(base);
+async function probeRelay(base) {
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), 5000);
+  try {
+    const r = await fetch(base + '/config', { cache: 'no-store', signal: ac.signal });
+    const j = r.ok ? await r.json() : null;
+    return j && Array.isArray(j.iceServers) ? j : null;
+  } catch (e) { return null; } finally { clearTimeout(t); }
+}
+async function chooseRelay() {
+  const param = normRelay(new URL(location.href).searchParams.get('relay'));
+  if (param) { store.set('relay', param); return param; }
+  const saved = store.get('relay');
+  if (saved) return saved;
+  if (/^https?:$/.test(location.protocol) && await probeRelay(location.origin)) return location.origin;
+  return normRelay(DEFAULT_RELAY);
+}
+
+let ICE = [{ urls: 'stun:stun.l.google.com:19302' }];   // replaced from /config
+let ws = null, wsOpen = false, wsDelay = 1000;
+let hosts = [];                 // [{name, os}] online at the relay
+let target = null;              // host we want
+let key = null;                 // Uint8Array key for target
+let pc = null, dc = null, gen = 0, phase = 'idle';   // idle | connecting | connected
+let offerAuth = null, answerTimer = null, retryTimer = null, discTimer = null, retries = 0;
+let hostInfo = null;            // 'hello' from the host
+let lastError = '';
+
+/* ---------------- UI helpers ---------------- */
 function setStatus(text, cls) {
   statusEl.textContent = text;
   dot.className = cls === 'on' ? 'on' : cls === 'bad' ? 'bad' : '';
 }
 function showOverlay(title, sub, err) {
+  connectLayer.classList.add('hidden');
   overlay.classList.remove('hidden');
   overlay.classList.toggle('err', !!err);
   overlay.querySelector('h1').textContent = title;
   overlay.querySelector('p').textContent = sub || '';
 }
-function hideOverlay() { overlay.classList.add('hidden'); }
+function hideLayers() { overlay.classList.add('hidden'); connectLayer.classList.add('hidden'); }
+function hostOS() { return hostInfo?.os || hosts.find(h => h.name === target)?.os || 'mac'; }
+function osLabel(os) { return os === 'windows' ? 'Windows' : os === 'mac' ? 'macOS' : os === 'linux' ? 'Linux' : ''; }
 
-/* ---------- signalling + WebRTC (unchanged fast path) ---------- */
-function connectSignal() {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws?role=viewer`);
-  ws.onopen = () => start();
-  ws.onclose = () => { setStatus('Signal lost — reconnecting…', 'bad'); setTimeout(connectSignal, 1500); };
-  ws.onmessage = async (ev) => {
-    const data = JSON.parse(ev.data);
-    if (data.type === 'answer') await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
+/* ---------------- connect card ---------------- */
+function showCard(withPassword, err) {
+  overlay.classList.add('hidden');
+  connectLayer.classList.remove('hidden');
+  const list = $('hostList'); list.textContent = '';
+  hosts.forEach(h => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'hrow' + (h.name === target ? ' sel' : '');
+    const live = document.createElement('span'); live.className = 'live';
+    const nm = document.createElement('b'); nm.textContent = h.name;
+    const os = document.createElement('span'); os.className = 'os'; os.textContent = osLabel(h.os);
+    b.append(live, nm, os);
+    b.addEventListener('click', () => selectHost(h.name));
+    list.appendChild(b);
+  });
+  $('noHosts').classList.toggle('hide', hosts.length > 0 || !wsOpen);
+  const online = target && hosts.some(h => h.name === target);
+  $('cardSub').textContent = !RELAY ? 'Enter the address of your relay to start.'
+    : !wsOpen ? 'Can’t reach the relay at ' + relayLabel() + ' — retrying…'
+    : hosts.length ? (online && withPassword ? 'Enter the password to connect.' : 'Pick the computer to connect to.')
+    : 'Waiting for a computer to come online…';
+  $('relayName').textContent = relayLabel() || 'not set';
+  const form = $('pwForm');
+  form.classList.toggle('hide', !(withPassword && online));
+  if (withPassword && online) {
+    $('pwHost').textContent = target; $('pwUser').value = target;
+    $('pwErr').textContent = err || '';
+    $('pwGo').disabled = false; $('pwGo').textContent = 'Connect';
+    setTimeout(() => $('pw').focus(), 30);
+  }
+  const close = $('cardClose');
+  close.style.display = phase === 'connected' ? '' : 'none';
+}
+$('cardClose').addEventListener('click', () => { if (phase === 'connected') hideLayers(); });
+
+function selectHost(name) {
+  if (phase === 'connected' && name === target) { hideLayers(); return; }
+  if (name !== target) { teardown(); phase = 'idle'; hostInfo = null; retries = 0; }
+  target = name; store.set('last', name);
+  updateLink();
+  const saved = store.get('key.' + name);
+  key = saved && saved.length === 64 ? fromHex(saved) : null;
+  updateHostBtn();
+  if (key) connect(); else showCard(true);
+}
+// Keep the address bar a shareable / bookmarkable link to this host (and relay).
+function updateLink() {
+  if (!target) return;
+  const u = new URL(location.href); u.searchParams.set('host', target);
+  if (RELAY !== location.origin) u.searchParams.set('relay', relayParam());
+  try { history.replaceState(null, '', u); } catch (e) {}
+}
+function updateHostBtn() {
+  const b = $('hostBtn'); b.classList.toggle('hide', !target);
+  b.textContent = target ? (target + (osLabel(hostOS()) ? ' · ' + osLabel(hostOS()) : '')) : '';
+  document.title = target ? target + ' — RemoteShare' : 'RemoteShare';
+}
+$('hostBtn').addEventListener('click', () => { closeAll(); showCard(false); });
+
+$('pwForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const pw = $('pw').value.trim();
+  if (!pw) { $('pwErr').textContent = 'Enter the password.'; return; }
+  $('pwGo').disabled = true; $('pwGo').textContent = 'Checking…';
+  await sleep(20);                                   // let the button repaint
+  key = deriveKey(pw, target);
+  store.set('key.' + target, $('remember').checked ? toHex(key) : null);
+  $('pw').value = '';
+  connect();
+});
+
+/* ---------------- signalling ---------------- */
+function retrySignal() { setTimeout(connectSignal, wsDelay); wsDelay = Math.min(wsDelay * 2, 10000); }
+function relayDown() {
+  if (phase === 'connected') return;                 // media is peer-to-peer: keep the session
+  setStatus('Relay unreachable — retrying…', 'bad');
+  showCard(false);
+}
+async function connectSignal() {
+  const cfg = await probeRelay(RELAY);               // fresh ICE / TURN credentials each time
+  if (cfg) ICE = cfg.iceServers;
+  try { ws = new WebSocket(RELAY.replace(/^http/i, 'ws') + '/ws?role=viewer'); }
+  catch (e) { relayDown(); retrySignal(); return; }
+  ws.onopen = () => { wsOpen = true; wsDelay = 1000; };
+  ws.onclose = () => { wsOpen = false; relayDown(); retrySignal(); };
+  ws.onmessage = (ev) => {
+    let data; try { data = JSON.parse(ev.data); } catch (e) { return; }
+    if (data.type === 'hosts') onHosts(data.hosts || []);
+    else if (data.type === 'answer') onAnswer(data);
+    else if (data.type === 'error') onSignalError(data);
   };
 }
-function waitIceComplete(pc) {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+function sendSignal(obj) { if (ws && wsOpen) { ws.send(JSON.stringify(obj)); return true; } return false; }
+
+function onHosts(list) {
+  hosts = list;
+  if (!target) {
+    const want = new URL(location.href).searchParams.get('host');
+    const last = store.get('last');
+    if (want) target = want;
+    else if (last && hosts.some(h => h.name === last)) target = last;
+    else if (hosts.length === 1) target = hosts[0].name;
+    if (target) { const s = store.get('key.' + target); key = s && s.length === 64 ? fromHex(s) : null; }
+  }
+  updateHostBtn();
+  if (phase === 'connected') { if (!connectLayer.classList.contains('hidden')) showCard(false); return; }
+  if (!target) { setStatus(hosts.length ? 'Choose a computer' : 'No computers online', ''); showCard(false); return; }
+  if (!hosts.some(h => h.name === target)) {
+    cancelPending();
+    setStatus('Waiting for ' + target + '…', '');
+    if (hosts.length) showCard(false);
+    else showOverlay('Waiting for “' + target + '”…', 'It’s offline right now. This page connects automatically when it comes back online.');
+    return;
+  }
+  if (!key) { setStatus('Password needed', ''); if (connectLayer.classList.contains('hidden') || $('pwForm').classList.contains('hide')) showCard(true); return; }
+  if (phase === 'idle' && !retryTimer) connect();
+}
+
+function onSignalError(d) {
+  if (d.from && d.from !== target) return;
+  if (d.reason === 'auth') {
+    teardown(); phase = 'idle';
+    store.set('key.' + target, null); key = null;
+    setStatus('Wrong password', 'bad'); showCard(true, 'Wrong password for “' + target + '”.');
+  } else if (d.reason === 'locked') {
+    retry('Too many wrong passwords were tried; the host is pausing for a minute.', 30000);
+  } else if (d.reason === 'busy') {
+    retry('The host already has the maximum number of viewers.', 10000);
+  } else if (d.reason === 'offline') {
+    teardown(); phase = 'idle'; onHosts(hosts.filter(h => h.name !== d.from));
+  } else {
+    retry('The host could not start the session (' + (d.reason || 'error') + ').');
+  }
+}
+
+/* ---------------- WebRTC session ---------------- */
+function hasTurn(servers) {
+  return servers.some(s => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(u => /^turns?:/.test(String(u))));
+}
+function waitIce(p, ms) {
+  if (p.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise(res => {
-    const check = () => { if (pc.iceGatheringState === 'complete') { pc.removeEventListener('icegatheringstatechange', check); res(); } };
-    pc.addEventListener('icegatheringstatechange', check);
+    const t = setTimeout(done, ms);
+    function done() { clearTimeout(t); p.removeEventListener('icegatheringstatechange', check); res(); }
+    function check() { if (p.iceGatheringState === 'complete') done(); }
+    p.addEventListener('icegatheringstatechange', check);
   });
 }
-function hasTurn(servers) {
-  return servers.some(s => { const a = Array.isArray(s.urls) ? s.urls : [s.urls]; return a.some(u => String(u).startsWith('turn:')); });
-}
-async function start() {
+function cancelPending() { if (phase !== 'connected') { teardown(); phase = 'idle'; } clearTimeout(retryTimer); retryTimer = null; }
+function teardown() {
+  gen++;
+  clearTimeout(answerTimer); clearTimeout(discTimer);
+  releaseAll(false);
+  if (dc) { try { dc.close(); } catch (e) {} }
   if (pc) { try { pc.close(); } catch (e) {} }
-  const policy = hasTurn(ICE) ? 'relay' : 'all';
-  pc = new RTCPeerConnection({ iceServers: ICE, iceTransportPolicy: policy });
-  pc.addTransceiver('video', { direction: 'recvonly' });
-  pc.addTransceiver('audio', { direction: 'recvonly' });
-  dc = pc.createDataChannel('control', { ordered: true });
+  pc = dc = null; offerAuth = null;
+  setControlUI();
+}
+function canStart() { return wsOpen && target && key && hosts.some(h => h.name === target); }
 
-  pc.ontrack = (ev) => {
-    video.srcObject = ev.streams[0];
-    video.play().catch(() => { document.addEventListener('pointerdown', () => video.play(), { once: true }); });
-  };
-  pc.onconnectionstatechange = () => {
-    const s = pc.connectionState;
-    if (s === 'connected') { setStatus('Connected', 'on'); hideOverlay(); video.focus(); }
-    else if (s === 'connecting') setStatus('Connecting…', '');
-    else if (s === 'failed') { setStatus('Connection failed', 'bad'); showOverlay('Connection failed', 'Could not reach the host (NAT/TURN). Check the relay is running with TURN.', true); }
-    else if (s === 'disconnected' || s === 'closed') { setStatus('Disconnected', 'bad'); showOverlay('Disconnected', 'The host went away. Waiting…', true); }
-  };
-  setStatus('Negotiating…', '');
-  await pc.setLocalDescription(await pc.createOffer());
-  await waitIceComplete(pc);
-  ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }));
+async function connect() {
+  clearTimeout(retryTimer); retryTimer = null;
+  if (!canStart()) { onHosts(hosts); return; }
+  teardown();
+  const my = gen; phase = 'connecting';
+  setStatus('Connecting to ' + target + '…', '');
+  showOverlay('Connecting to “' + target + '”…', 'Setting up a direct, encrypted link.');
+  try {
+    const p = pc = new RTCPeerConnection({ iceServers: ICE, iceTransportPolicy: hasTurn(ICE) ? 'relay' : 'all' });
+    p.addTransceiver('video', { direction: 'recvonly' });
+    p.addTransceiver('audio', { direction: 'recvonly' });
+    const ch = dc = p.createDataChannel('control', { ordered: true });
+    ch.onopen = () => { if (my === gen) setControlUI(); };
+    ch.onclose = () => { if (my === gen && phase === 'connected') retry('The host ended the session.'); };
+    ch.onmessage = (ev) => { if (my === gen) onHostMessage(ev.data); };
+    p.ontrack = (ev) => {
+      if (my !== gen) return;
+      if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 0;   // lowest latency
+      else if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0;
+      let ms = video.srcObject;
+      if (!(ms instanceof MediaStream) || ms._gen !== my) { ms = new MediaStream(); ms._gen = my; video.srcObject = ms; }
+      ms.addTrack(ev.track);
+      startPlayback();
+    };
+    p.onconnectionstatechange = () => {
+      if (my !== gen) return;
+      const s = p.connectionState;
+      if (s === 'connected') {
+        phase = 'connected'; retries = 0; lastError = ''; updateLink();
+        clearTimeout(discTimer); clearTimeout(answerTimer);
+        setStatus('Connected', 'on'); hideLayers(); setControlUI(); video.focus();
+      } else if (s === 'disconnected') {
+        setStatus('Connection unstable…', 'bad');
+        clearTimeout(discTimer);
+        discTimer = setTimeout(() => { if (my === gen && p.connectionState !== 'connected') retry('Connection lost.'); }, 5000);
+      } else if (s === 'failed') {
+        retry(phase === 'connected' ? 'Connection lost.' : 'Could not reach the host (network / NAT). If this keeps happening, run the relay with TURN.');
+      }
+    };
+    await p.setLocalDescription(await p.createOffer());
+    await waitIce(p, 3000);
+    if (my !== gen) return;
+    const sdp = p.localDescription.sdp;
+    offerAuth = hmacHex(key, 'offer\n' + sdp);
+    if (!sendSignal({ type: 'offer', to: target, sdp, auth: offerAuth })) throw new Error('relay connection lost');
+    answerTimer = setTimeout(() => { if (my === gen && phase === 'connecting') retry('The host did not answer.'); }, 15000);
+  } catch (e) {
+    if (my === gen) retry('Could not start: ' + (e.message || e));
+  }
 }
 
-/* ---------- control channel ---------- */
-function dcOpen() { return dc && dc.readyState === 'open'; }
-function sendCtl(o) { if (dcOpen()) dc.send(JSON.stringify(o)); }
+async function onAnswer(d) {
+  if (!pc || phase !== 'connecting' || d.from !== target || !offerAuth) return;
+  const my = gen;
+  if (hmacHex(key, 'answer\n' + offerAuth + '\n' + d.sdp) !== d.auth) {
+    teardown(); phase = 'idle';
+    setStatus('Host not verified', 'bad');
+    showOverlay('Couldn’t verify the host', 'Its reply wasn’t signed with this password, so nothing was sent to it. If the host’s password changed, choose “Forget saved password” in Settings.', true);
+    return;
+  }
+  clearTimeout(answerTimer);
+  try { await pc.setRemoteDescription({ type: 'answer', sdp: d.sdp }); }
+  catch (e) { if (my === gen) retry('Bad answer from host: ' + e.message); }
+}
 
-/* ---------- mouse ---------- */
-function normPos(e) {
-  const r = video.getBoundingClientRect();
-  const vw = video.videoWidth, vh = video.videoHeight;
+function retry(msg, delayMs) {
+  teardown(); phase = 'idle';
+  clearTimeout(retryTimer);
+  const delay = delayMs || Math.min(1000 * 2 ** retries, 10000); retries++;
+  lastError = msg;
+  setStatus('Reconnecting…', 'bad');
+  showOverlay('Reconnecting…', msg, false);
+  retryTimer = setTimeout(() => { retryTimer = null; if (canStart()) connect(); else onHosts(hosts); }, delay);
+}
+
+let autoMuted = false;
+function startPlayback() {
+  video.play().catch(() => {
+    // Browsers block sound until the user interacts: play muted, unmute on first touch/key.
+    video.muted = true; autoMuted = true; updateAudioBtn();
+    video.play().catch(() => {});
+  });
+}
+function unmuteOnGesture() { if (autoMuted) { autoMuted = false; video.muted = false; video.play().catch(() => {}); updateAudioBtn(); } }
+document.addEventListener('pointerdown', unmuteOnGesture, true);
+document.addEventListener('keydown', unmuteOnGesture, true);
+
+/* ---------------- messages from the host ---------------- */
+function onHostMessage(raw) {
+  let m; try { m = JSON.parse(raw); } catch (e) { return; }
+  if (m.t === 'hello') {
+    hostInfo = m;
+    updateHostBtn(); buildHotkeys(); buildOSK(); applySwapDefault(); setControlUI();
+    const sel = $('monSel'); sel.textContent = '';
+    const mons = (m.monitors || []).filter(x => x.i > 0);
+    if (mons.length > 1) {
+      mons.forEach(x => { const o = document.createElement('option'); o.value = x.i; o.textContent = `Screen ${x.i}${x.primary ? ' (main)' : ''} · ${x.w}×${x.h}`; sel.appendChild(o); });
+      const all = document.createElement('option'); all.value = 0; all.textContent = 'All screens'; sel.appendChild(all);
+      sel.value = String(m.monitor);
+    }
+    sel.classList.toggle('hide', mons.length < 2);
+  }
+}
+$('monSel').addEventListener('change', (e) => { sendCtl({ t: 'monitor', i: Number(e.target.value) }); video.focus(); });
+
+/* ---------------- control channel ---------------- */
+function canControl() { return phase === 'connected' && dc && dc.readyState === 'open' && !(hostInfo && hostInfo.viewOnly); }
+function sendCtl(o) { if (dc && dc.readyState === 'open') { try { dc.send(JSON.stringify(o)); } catch (e) {} } }
+setInterval(() => sendCtl({ t: 'ping' }), 2000);           // host frees our slot if this stops
+// Closing / reloading the tab: tell the host right away so the slot frees instantly.
+window.addEventListener('pagehide', () => { sendCtl({ t: 'bye' }); try { pc && pc.close(); } catch (e) {} });
+window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });   // back/forward cache
+function setControlUI() {
+  const vo = !!(hostInfo && hostInfo.viewOnly);
+  $('viewOnly').classList.toggle('hide', !vo || phase !== 'connected');
+  ['btnKbd', 'btnHot', 'btnType'].forEach(id => { $(id).style.display = vo ? 'none' : ''; });
+  video.style.cursor = vo ? 'default' : 'crosshair';
+}
+
+/* ---------------- mouse ---------------- */
+function contentRect() {
+  const r = video.getBoundingClientRect(), vw = video.videoWidth, vh = video.videoHeight;
   if (!vw || !vh) return null;
-  const scale = Math.min(r.width / vw, r.height / vh);
-  const dw = vw * scale, dh = vh * scale;
-  const offx = r.left + (r.width - dw) / 2, offy = r.top + (r.height - dh) / 2;
-  const x = (e.clientX - offx) / dw, y = (e.clientY - offy) / dh;
-  if (x < 0 || x > 1 || y < 0 || y > 1) return null;
-  return { x, y };
+  const s = Math.min(r.width / vw, r.height / vh), w = vw * s, h = vh * s;
+  return { x: r.left + (r.width - w) / 2, y: r.top + (r.height - h) / 2, w, h };
 }
-let pendingMove = null;
-video.addEventListener('mousemove', (e) => { const p = normPos(e); if (p) pendingMove = p; });
-(function moveLoop(){ if (pendingMove && dcOpen()) { sendCtl({ t:'mm', x:pendingMove.x, y:pendingMove.y }); pendingMove = null; } requestAnimationFrame(moveLoop); })();
-video.addEventListener('mousedown', (e) => { const p = normPos(e); if (!p) return; e.preventDefault(); sendCtl({ t:'mm', x:p.x, y:p.y }); pendingMove = null; sendCtl({ t:'md', b:e.button, x:p.x, y:p.y }); });
-video.addEventListener('mouseup',   (e) => { const p = normPos(e); if (!p) return; e.preventDefault(); sendCtl({ t:'mu', b:e.button, x:p.x, y:p.y }); });
-video.addEventListener('contextmenu', (e) => e.preventDefault());
-video.addEventListener('wheel', (e) => { if (!normPos(e)) return; e.preventDefault(); sendCtl({ t:'scroll', dx:Math.sign(e.deltaX), dy:-Math.sign(e.deltaY) }); }, { passive:false });
+// Normalised [0..1] position on the remote screen; null when outside the picture
+// (unless `clamp`, used while dragging so the edge is still reachable).
+function normPos(cx, cy, clamp) {
+  const c = contentRect(); if (!c) return null;
+  let x = (cx - c.x) / c.w, y = (cy - c.y) / c.h;
+  if (clamp) { x = Math.min(Math.max(x, 0), 1); y = Math.min(Math.max(y, 0), 1); }
+  else if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+  return { x: +x.toFixed(5), y: +y.toFixed(5) };
+}
+let pendingMove = null, wheelX = 0, wheelY = 0;
+const buttonsDown = new Set();
+(function frameLoop() {
+  if (canControl()) {
+    if (pendingMove) { sendCtl({ t: 'mm', x: pendingMove.x, y: pendingMove.y }); }
+    if (wheelX || wheelY) { sendCtl({ t: 'scroll', dx: Math.round(wheelX * 10) / 10, dy: Math.round(wheelY * 10) / 10 }); }
+  }
+  pendingMove = null; wheelX = wheelY = 0;
+  requestAnimationFrame(frameLoop);
+})();
+function flushMove(p) { pendingMove = null; sendCtl({ t: 'mm', x: p.x, y: p.y }); }
 
-/* ---------- physical keyboard forwarding ---------- */
-function typingInUI() { const el = document.activeElement; return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable); }
+let lastClick = { t: 0, x: 0, y: 0, b: -1, n: 0 };
+function clickCount(b, x, y, slop) {
+  const now = performance.now();
+  const same = b === lastClick.b && now - lastClick.t < 500 && Math.abs(x - lastClick.x) < slop && Math.abs(y - lastClick.y) < slop;
+  lastClick = { t: now, x, y, b, n: same ? lastClick.n + 1 : 1 };
+  return lastClick.n;
+}
+video.addEventListener('mousedown', (e) => {
+  if (!canControl()) return;
+  const p = normPos(e.clientX, e.clientY, false); if (!p) return;
+  e.preventDefault(); video.focus(); hideRemoteCursor();
+  flushMove(p);
+  const n = e.detail || clickCount(e.button, e.clientX, e.clientY, 6);
+  buttonsDown.add(e.button);
+  sendCtl({ t: 'md', b: e.button, x: p.x, y: p.y, n });
+});
+window.addEventListener('mousemove', (e) => {
+  if (!canControl()) return;
+  const p = normPos(e.clientX, e.clientY, buttonsDown.size > 0);
+  if (p) pendingMove = p;
+});
+window.addEventListener('mouseup', (e) => {
+  if (!buttonsDown.has(e.button)) return;
+  buttonsDown.delete(e.button);
+  e.preventDefault();
+  const p = normPos(e.clientX, e.clientY, true);
+  pendingMove = null;
+  sendCtl(p ? { t: 'mu', b: e.button, x: p.x, y: p.y, n: e.detail || 1 } : { t: 'mu', b: e.button, n: 1 });
+});
+video.addEventListener('contextmenu', (e) => e.preventDefault());
+video.addEventListener('auxclick', (e) => e.preventDefault());
+video.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (!canControl()) return;
+  const k = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 800 : 1;
+  wheelX += e.deltaX * k; wheelY += e.deltaY * k;
+}, { passive: false });
+
+/* ---------------- touch (phones / tablets) ----------------
+   tap = click, double-tap = double-click, long-press = right-click,
+   drag = drag, two-finger drag = scroll. */
+const rc = $('rc');
+function showRemoteCursor(p) {
+  const c = contentRect(); if (!c) return;
+  const s = $('stage').getBoundingClientRect();
+  rc.style.left = (c.x - s.left + p.x * c.w) + 'px'; rc.style.top = (c.y - s.top + p.y * c.h) + 'px';
+  rc.style.display = 'block';
+}
+function hideRemoteCursor() { rc.style.display = 'none'; }
+const touches = new Map(); let tg = null;
+function centroid() { let x = 0, y = 0; touches.forEach(t => { x += t.x; y += t.y; }); return { x: x / touches.size, y: y / touches.size }; }
+video.addEventListener('pointerdown', (e) => {
+  if (e.pointerType !== 'touch') return;
+  e.preventDefault();
+  if (!canControl()) return;
+  try { video.setPointerCapture(e.pointerId); } catch (_) {}
+  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (touches.size === 1) {
+    const p = normPos(e.clientX, e.clientY, false);
+    if (!p) { tg = null; return; }
+    tg = { mode: 'pending', sx: e.clientX, sy: e.clientY, p, timer: setTimeout(() => {
+      if (tg && tg.mode === 'pending') {          // long-press: right click
+        tg.mode = 'done';
+        sendCtl({ t: 'md', b: 2, x: tg.p.x, y: tg.p.y, n: 1 }); sendCtl({ t: 'mu', b: 2, x: tg.p.x, y: tg.p.y, n: 1 });
+        if (navigator.vibrate) navigator.vibrate(15);
+      }
+    }, 550) };
+    flushMove(p); showRemoteCursor(p);
+  } else {
+    if (tg && tg.mode !== 'scroll') {
+      clearTimeout(tg.timer);
+      if (tg.mode === 'drag') sendCtl({ t: 'mu', b: 0, x: tg.p.x, y: tg.p.y, n: 1 });
+    }
+    const c = centroid(); tg = { mode: 'scroll', cx: c.x, cy: c.y };
+  }
+});
+video.addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'touch' || !touches.has(e.pointerId)) return;
+  e.preventDefault();
+  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (!tg || !canControl()) return;
+  if (tg.mode === 'pending' && Math.hypot(e.clientX - tg.sx, e.clientY - tg.sy) > 10) {
+    clearTimeout(tg.timer); tg.mode = 'drag';
+    sendCtl({ t: 'md', b: 0, x: tg.p.x, y: tg.p.y, n: 1 });
+  }
+  if (tg.mode === 'drag') {
+    const p = normPos(e.clientX, e.clientY, true);
+    if (p) { tg.p = p; pendingMove = p; showRemoteCursor(p); }
+  } else if (tg.mode === 'scroll') {
+    const c = centroid();
+    wheelX += (tg.cx - c.x) * 1.5; wheelY += (tg.cy - c.y) * 1.5;
+    tg.cx = c.x; tg.cy = c.y;
+  }
+});
+function touchEnd(e) {
+  if (e.pointerType !== 'touch' || !touches.has(e.pointerId)) return;
+  e.preventDefault();
+  touches.delete(e.pointerId);
+  if (!tg) return;
+  clearTimeout(tg.timer);
+  if (tg.mode === 'pending' && e.type === 'pointerup' && canControl()) {
+    const n = clickCount(0, tg.sx, tg.sy, 24);
+    sendCtl({ t: 'md', b: 0, x: tg.p.x, y: tg.p.y, n }); sendCtl({ t: 'mu', b: 0, x: tg.p.x, y: tg.p.y, n });
+    tg = null;
+  } else if (tg.mode === 'drag') {
+    pendingMove = null; sendCtl({ t: 'mu', b: 0, x: tg.p.x, y: tg.p.y, n: 1 }); tg = null;
+  } else if (touches.size === 0) tg = null;
+  else if (tg.mode === 'scroll') { const c = centroid(); tg.cx = c.x; tg.cy = c.y; }   // no jump when a finger lifts
+}
+video.addEventListener('pointerup', touchEnd);
+video.addEventListener('pointercancel', touchEnd);
+
+/* ---------------- keyboard ---------------- */
+const keysDown = new Set();                 // host-side codes we've pressed
+const MODS = new Set(['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight']);
+let swapMods = false;
+function applySwapDefault() {
+  const saved = store.get('swap.' + target);
+  swapMods = saved != null ? saved === '1' : (VIEWER_MAC !== (hostOS() === 'mac'));
+  $('optSwap').checked = swapMods;
+  $('swapHint').textContent = VIEWER_MAC
+    ? (hostOS() === 'mac' ? 'Both computers are Macs, so this is normally off.' : 'On: your ⌘ acts as Ctrl on Windows (⌘C copies), and Ctrl acts as the Windows key.')
+    : (hostOS() === 'mac' ? 'On: your Ctrl acts as ⌘ on the Mac (Ctrl+C copies), and the Windows key acts as Ctrl.' : 'Both computers use Ctrl, so this is normally off.');
+}
+$('optSwap').addEventListener('change', (e) => { swapMods = e.target.checked; store.set('swap.' + target, swapMods ? '1' : '0'); });
+const SWAP = { MetaLeft: 'ControlLeft', MetaRight: 'ControlRight', ControlLeft: 'MetaLeft', ControlRight: 'MetaRight' };
+const mapCode = (code) => (swapMods && SWAP[code]) || code;
+function typingInUI() { const el = document.activeElement; return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable); }
+function uiBlocking() { return !connectLayer.classList.contains('hidden'); }
+function keyDown(code) { keysDown.add(code); sendCtl({ t: 'kd', code }); }
+function keyUp(code) { if (keysDown.delete(code)) sendCtl({ t: 'ku', code }); }
+function releaseAll(send = true) {
+  if (send && (keysDown.size || buttonsDown.size)) { [...keysDown].forEach(keyUp); sendCtl({ t: 'release' }); }
+  keysDown.clear(); buttonsDown.clear();
+}
 window.addEventListener('keydown', (e) => {
   if (e.code === 'Escape' && anyPopOpen()) { closeAll(); e.preventDefault(); return; }
-  if (typingInUI()) return;
-  if (dcOpen()) { e.preventDefault(); sendCtl({ t:'kd', code:e.code }); }
+  if (typingInUI() || uiBlocking() || !canControl() || !e.code) return;
+  e.preventDefault();
+  keyDown(mapCode(e.code));
 });
-window.addEventListener('keyup', (e) => { if (typingInUI()) return; if (dcOpen()) { e.preventDefault(); sendCtl({ t:'ku', code:e.code }); } });
+window.addEventListener('keyup', (e) => {
+  if (!e.code) return;
+  const code = mapCode(e.code);
+  if (!keysDown.has(code)) return;
+  e.preventDefault();
+  keyUp(code);
+  // macOS browsers never send keyup for keys released while ⌘ is held, so
+  // release everything else when ⌘ goes up (otherwise keys stick on the host).
+  if (e.code === 'MetaLeft' || e.code === 'MetaRight') [...keysDown].filter(c => !MODS.has(c)).forEach(keyUp);
+});
+// Leaving the tab (⌘Tab, Alt+Tab, clicking elsewhere) must not leave keys held.
+window.addEventListener('blur', () => releaseAll(true));
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(true); });
 
-/* ---------- key helpers (used by hotkeys, OSK, type) ---------- */
-const armed = new Set();                             // sticky modifiers from the OSK
-function pressKey(code) {
-  const mods = [...armed];
-  mods.forEach(m => sendCtl({ t:'kd', code:m }));
-  sendCtl({ t:'kd', code }); sendCtl({ t:'ku', code });
-  mods.reverse().forEach(m => sendCtl({ t:'ku', code:m }));
-}
+/* ---------------- shortcuts, on-screen keyboard, typing ---------------- */
+const armed = new Set();                      // one-shot modifiers from the OSK
 async function sendCombo(codes) {
-  for (const c of codes) { sendCtl({ t:'kd', code:c }); await sleep(8); }
-  await sleep(45);
-  for (const c of [...codes].reverse()) { sendCtl({ t:'ku', code:c }); await sleep(8); }
+  for (const c of codes) { keyDown(c); await sleep(10); }
+  await sleep(50);
+  for (const c of [...codes].reverse()) { keyUp(c); await sleep(10); }
 }
-
-/* ---------- hotkeys ---------- */
-const HOTKEYS = [
-  { b:'⌘ Space',   s:'Spotlight',     codes:['MetaLeft','Space'] },
-  { b:'⌘ Tab',     s:'Switch app',    codes:['MetaLeft','Tab'] },
-  { b:'⌘ C',       s:'Copy',          codes:['MetaLeft','KeyC'] },
-  { b:'⌘ V',       s:'Paste',         codes:['MetaLeft','KeyV'] },
-  { b:'⌘ W',       s:'Close window',  codes:['MetaLeft','KeyW'] },
-  { b:'⌘ Q',       s:'Quit app',      codes:['MetaLeft','KeyQ'] },
-  { b:'⌘⇧ 4',      s:'Screenshot',    codes:['MetaLeft','ShiftLeft','Digit4'] },
-  { b:'⌃⌘ Q',      s:'Lock screen',   codes:['ControlLeft','MetaLeft','KeyQ'] },
-  { b:'Esc',       s:'Escape',        codes:['Escape'] },
-  { b:'⌃⌥⌦',       s:'Ctrl+Alt+Del',  codes:['ControlLeft','AltLeft','Delete'] },
-];
-const hkgrid = document.getElementById('hkgrid');
-HOTKEYS.forEach(h => {
-  const el = document.createElement('button');
-  el.className = 'hk nofocus';
-  el.innerHTML = `<b>${h.b}</b><span>${h.s}</span>`;
-  el.addEventListener('click', () => sendCombo(h.codes));
-  hkgrid.appendChild(el);
-});
-
-/* ---------- on-screen keyboard ---------- */
-const FN = [['esc','Escape'],['F1','F1'],['F2','F2'],['F3','F3'],['F4','F4'],['F5','F5'],['F6','F6'],['F7','F7'],['F8','F8'],['F9','F9'],['F10','F10'],['F11','F11'],['F12','F12'],['⌦','Delete']];
-const LAYOUT = [
-  [['`','Backquote'],['1','Digit1'],['2','Digit2'],['3','Digit3'],['4','Digit4'],['5','Digit5'],['6','Digit6'],['7','Digit7'],['8','Digit8'],['9','Digit9'],['0','Digit0'],['-','Minus'],['=','Equal'],['⌫','Backspace','wide']],
-  [['⇥','Tab','wide'],['Q','KeyQ'],['W','KeyW'],['E','KeyE'],['R','KeyR'],['T','KeyT'],['Y','KeyY'],['U','KeyU'],['I','KeyI'],['O','KeyO'],['P','KeyP'],['[','BracketLeft'],[']','BracketRight'],['\\','Backslash']],
-  [['⇪','CapsLock'],['A','KeyA'],['S','KeyS'],['D','KeyD'],['F','KeyF'],['G','KeyG'],['H','KeyH'],['J','KeyJ'],['K','KeyK'],['L','KeyL'],[';','Semicolon'],["'",'Quote'],['⏎','Enter','wide']],
-  [['⇧','ShiftLeft','mod'],['Z','KeyZ'],['X','KeyX'],['C','KeyC'],['V','KeyV'],['B','KeyB'],['N','KeyN'],['M','KeyM'],[',','Comma'],['.','Period'],['/','Slash'],['⇧','ShiftRight','mod']],
-  [['⌃','ControlLeft','mod'],['⌥','AltLeft','mod'],['⌘','MetaLeft','mod'],['space','Space','space'],['⌘','MetaRight','mod'],['←','ArrowLeft'],['↑','ArrowUp'],['↓','ArrowDown'],['→','ArrowRight']],
-];
-const osk = document.getElementById('osk');
-function makeKey(def, fn) {
-  const [label, code, flag] = def;
-  const el = document.createElement('div');
-  el.className = 'key nofocus' + (fn ? ' fn' : '') + (flag === 'wide' ? ' wide' : '') + (flag === 'space' ? ' space' : '') + (flag === 'mod' ? ' mod' : '');
-  el.textContent = label;
-  el.dataset.code = code;
-  if (flag === 'mod') {
+async function pressKey(code) {
+  const mods = [...armed];
+  await sendCombo([...mods, code]);
+  armed.clear(); $('osk').querySelectorAll('.key.mod.on').forEach(k => k.classList.remove('on'));
+}
+const HOTKEYS = {
+  mac: [
+    ['⌘ Space', 'Spotlight', ['MetaLeft', 'Space']], ['⌘ Tab', 'Switch app', ['MetaLeft', 'Tab']],
+    ['⌘ C', 'Copy', ['MetaLeft', 'KeyC']], ['⌘ V', 'Paste', ['MetaLeft', 'KeyV']],
+    ['⌘ Z', 'Undo', ['MetaLeft', 'KeyZ']], ['⌘ W', 'Close window', ['MetaLeft', 'KeyW']],
+    ['⌘ Q', 'Quit app', ['MetaLeft', 'KeyQ']], ['⌘⇧ 4', 'Screenshot', ['MetaLeft', 'ShiftLeft', 'Digit4']],
+    ['⌃ ↑', 'Mission Control', ['ControlLeft', 'ArrowUp']], ['⌘⌥ Esc', 'Force quit', ['MetaLeft', 'AltLeft', 'Escape']],
+    ['⌃⌘ Q', 'Lock screen', ['ControlLeft', 'MetaLeft', 'KeyQ']], ['Esc', 'Escape', ['Escape']],
+  ],
+  windows: [
+    ['⊞ Win', 'Start menu', ['MetaLeft']], ['Alt Tab', 'Switch app', ['AltLeft', 'Tab']],
+    ['Ctrl C', 'Copy', ['ControlLeft', 'KeyC']], ['Ctrl V', 'Paste', ['ControlLeft', 'KeyV']],
+    ['Ctrl Z', 'Undo', ['ControlLeft', 'KeyZ']], ['Alt F4', 'Close window', ['AltLeft', 'F4']],
+    ['⊞ D', 'Show desktop', ['MetaLeft', 'KeyD']], ['⊞ E', 'File Explorer', ['MetaLeft', 'KeyE']],
+    ['⊞ ⇧ S', 'Screenshot', ['MetaLeft', 'ShiftLeft', 'KeyS']], ['Ctrl ⇧ Esc', 'Task Manager', ['ControlLeft', 'ShiftLeft', 'Escape']],
+    ['⊞ R', 'Run…', ['MetaLeft', 'KeyR']], ['Esc', 'Escape', ['Escape']],
+  ],
+};
+HOTKEYS.linux = HOTKEYS.windows;
+function buildHotkeys() {
+  const grid = $('hkgrid'); grid.textContent = '';
+  $('hotTitle').textContent = 'Send a ' + (osLabel(hostOS()) || 'host') + ' shortcut';
+  (HOTKEYS[hostOS()] || HOTKEYS.mac).forEach(([b, s, codes]) => {
+    const el = document.createElement('button'); el.className = 'hk nofocus';
+    const bb = document.createElement('b'); bb.textContent = b;
+    const ss = document.createElement('span'); ss.textContent = s;
+    el.append(bb, ss);
+    el.addEventListener('click', () => { if (canControl()) sendCombo(codes); });
+    grid.appendChild(el);
+  });
+}
+function buildOSK() {
+  const mac = hostOS() === 'mac';
+  const ctl = mac ? '⌃' : 'Ctrl', alt = mac ? '⌥' : 'Alt', meta = mac ? '⌘' : '⊞';
+  const FN = [['Esc','Escape'],['F1','F1'],['F2','F2'],['F3','F3'],['F4','F4'],['F5','F5'],['F6','F6'],['F7','F7'],['F8','F8'],['F9','F9'],['F10','F10'],['F11','F11'],['F12','F12'],['Home','Home'],['End','End'],[mac ? '⌦' : 'Del','Delete']];
+  const LAYOUT = [
+    [['`','Backquote'],['1','Digit1'],['2','Digit2'],['3','Digit3'],['4','Digit4'],['5','Digit5'],['6','Digit6'],['7','Digit7'],['8','Digit8'],['9','Digit9'],['0','Digit0'],['-','Minus'],['=','Equal'],['⌫','Backspace','wide']],
+    [['⇥','Tab','wide'],['Q','KeyQ'],['W','KeyW'],['E','KeyE'],['R','KeyR'],['T','KeyT'],['Y','KeyY'],['U','KeyU'],['I','KeyI'],['O','KeyO'],['P','KeyP'],['[','BracketLeft'],[']','BracketRight'],['\\','Backslash']],
+    [['⇪','CapsLock'],['A','KeyA'],['S','KeyS'],['D','KeyD'],['F','KeyF'],['G','KeyG'],['H','KeyH'],['J','KeyJ'],['K','KeyK'],['L','KeyL'],[';','Semicolon'],["'",'Quote'],['⏎','Enter','wide']],
+    [['⇧','ShiftLeft','mod'],['Z','KeyZ'],['X','KeyX'],['C','KeyC'],['V','KeyV'],['B','KeyB'],['N','KeyN'],['M','KeyM'],[',','Comma'],['.','Period'],['/','Slash'],['PgUp','PageUp'],['⇧','ShiftRight','mod']],
+    [[ctl,'ControlLeft','mod'],[alt,'AltLeft','mod'],[meta,'MetaLeft','mod'],['space','Space','space'],[alt,'AltRight','mod'],['PgDn','PageDown'],['←','ArrowLeft'],['↑','ArrowUp'],['↓','ArrowDown'],['→','ArrowRight']],
+  ];
+  const osk = $('osk'); osk.textContent = ''; armed.clear();
+  const make = (def, fn) => {
+    const [label, code, flag] = def;
+    const el = document.createElement('div');
+    el.className = 'key nofocus' + (fn ? ' fn' : '') + (flag ? ' ' + flag : '');
+    el.textContent = label; el.dataset.code = code;
     el.addEventListener('click', () => {
-      if (armed.has(code)) { armed.delete(code); } else { armed.add(code); }
-      // keep both Shift/Meta buttons of the same code in sync visually
-      osk.querySelectorAll(`.key.mod[data-code="${code}"]`).forEach(k => k.classList.toggle('on', armed.has(code)));
+      if (!canControl()) return;
+      if (flag === 'mod') {
+        const base = code.replace(/Right$/, 'Left');
+        armed.has(base) ? armed.delete(base) : armed.add(base);
+        osk.querySelectorAll('.key.mod').forEach(k => k.classList.toggle('on', armed.has(k.dataset.code.replace(/Right$/, 'Left'))));
+      } else pressKey(code);
     });
-  } else {
-    el.addEventListener('click', () => pressKey(code));
-  }
-  return el;
-}
-(function buildOSK() {
+    return el;
+  };
   const fnRow = document.createElement('div'); fnRow.className = 'krow fnrow';
-  FN.forEach(d => fnRow.appendChild(makeKey(d, true)));
-  osk.appendChild(fnRow);
-  LAYOUT.forEach(row => { const r = document.createElement('div'); r.className = 'krow'; row.forEach(d => r.appendChild(makeKey(d))); osk.appendChild(r); });
-})();
-
-/* ---------- type text ---------- */
-const CHARMAP = (() => {
-  const m = {};
-  for (let i = 0; i < 26; i++) { const c = String.fromCharCode(97 + i), K = 'Key' + c.toUpperCase(); m[c] = { code:K }; m[c.toUpperCase()] = { code:K, shift:true }; }
-  '0123456789'.split('').forEach(d => m[d] = { code:'Digit' + d });
-  Object.entries({ '!':'Digit1','@':'Digit2','#':'Digit3','$':'Digit4','%':'Digit5','^':'Digit6','&':'Digit7','*':'Digit8','(':'Digit9',')':'Digit0' }).forEach(([k,c]) => m[k] = { code:c, shift:true });
-  Object.entries({ '-':'Minus','=':'Equal','[':'BracketLeft',']':'BracketRight','\\':'Backslash',';':'Semicolon',"'":'Quote','`':'Backquote',',':'Comma','.':'Period','/':'Slash' }).forEach(([k,c]) => m[k] = { code:c });
-  Object.entries({ '_':'Minus','+':'Equal','{':'BracketLeft','}':'BracketRight','|':'Backslash',':':'Semicolon','"':'Quote','~':'Backquote','<':'Comma','>':'Period','?':'Slash' }).forEach(([k,c]) => m[k] = { code:c, shift:true });
-  m[' '] = { code:'Space' }; m['\n'] = { code:'Enter' }; m['\t'] = { code:'Tab' };
-  return m;
-})();
-async function typeText(str) {
-  for (const ch of str) {
-    const m = CHARMAP[ch]; if (!m) continue;
-    if (m.shift) sendCtl({ t:'kd', code:'ShiftLeft' });
-    sendCtl({ t:'kd', code:m.code }); sendCtl({ t:'ku', code:m.code });
-    if (m.shift) sendCtl({ t:'ku', code:'ShiftLeft' });
-    await sleep(6);
-  }
+  FN.forEach(d => fnRow.appendChild(make(d, true))); osk.appendChild(fnRow);
+  LAYOUT.forEach(row => { const r = document.createElement('div'); r.className = 'krow'; row.forEach(d => r.appendChild(make(d))); osk.appendChild(r); });
 }
-document.getElementById('sendText').addEventListener('click', async () => {
-  const box = document.getElementById('typebox');
-  const text = box.value; if (!text || !dcOpen()) return;
-  closeAll(); await typeText(text); box.value = ''; video.focus();
+$('sendText').addEventListener('click', () => {
+  const box = $('typebox'), text = box.value;
+  if (!text || !canControl()) return;
+  sendCtl({ t: 'text', s: text });
+  box.value = ''; closeAll(); video.focus();
 });
 
-/* ---------- toolbar: popovers, OSK, fullscreen, stats ---------- */
-const popHot = document.getElementById('popHot'), popType = document.getElementById('popType');
-const btnHot = document.getElementById('btnHot'), btnType = document.getElementById('btnType'), btnKbd = document.getElementById('btnKbd');
-function anyPopOpen() { return popHot.classList.contains('show') || popType.classList.contains('show'); }
-function closeAll() {
-  popHot.classList.remove('show'); popType.classList.remove('show');
-  btnHot.classList.remove('on'); btnType.classList.remove('on');
+/* ---------------- toolbar ---------------- */
+const pops = { popHot: 'btnHot', popType: 'btnType', popSet: 'btnSet' };
+function anyPopOpen() { return Object.keys(pops).some(p => $(p).classList.contains('show')); }
+function closeAll() { Object.entries(pops).forEach(([p, b]) => { $(p).classList.remove('show'); $(b).classList.remove('on'); }); }
+function togglePop(pop) {
+  const open = $(pop).classList.contains('show'); closeAll();
+  if (!open) { $(pop).classList.add('show'); $(pops[pop]).classList.add('on'); }
+  return !open;
 }
-function togglePop(pop, btn) {
-  const open = pop.classList.contains('show'); closeAll();
-  if (!open) { pop.classList.add('show'); btn.classList.add('on'); }
-}
-btnHot.addEventListener('click', () => togglePop(popHot, btnHot));
-btnType.addEventListener('click', () => { togglePop(popType, btnType); if (popType.classList.contains('show')) document.getElementById('typebox').focus(); });
-btnKbd.addEventListener('click', () => { osk.classList.toggle('show'); btnKbd.classList.toggle('on', osk.classList.contains('show')); });
+$('btnHot').addEventListener('click', () => togglePop('popHot'));
+$('btnType').addEventListener('click', () => { if (togglePop('popType')) $('typebox').focus(); });
+$('btnSet').addEventListener('click', () => togglePop('popSet'));
+$('btnKbd').addEventListener('click', () => { const o = $('osk').classList.toggle('show'); $('btnKbd').classList.toggle('on', o); });
+$('btnForget').addEventListener('click', () => { if (target) { store.set('key.' + target, null); } closeAll(); key = null; teardown(); phase = 'idle'; showCard(true, 'Saved password removed.'); });
+$('btnSwitch').addEventListener('click', () => { closeAll(); showCard(false); });
+$('btnRelay').addEventListener('click', () => { closeAll(); showCard(false); openRelayForm(''); });
 
-document.getElementById('btnStats').addEventListener('click', (e) => { statsEl.classList.toggle('hide'); e.currentTarget.classList.toggle('on', !statsEl.classList.contains('hide')); });
-const btnFull = document.getElementById('btnFull');
-btnFull.addEventListener('click', () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen?.(); else document.exitFullscreen?.(); });
+/* ---------------- relay picker ---------------- */
+function openRelayForm(msg) {
+  $('relayForm').classList.remove('hide');
+  $('relayIn').value = relayLabel();
+  $('relayErr').textContent = msg || '';
+  setTimeout(() => { $('relayIn').focus(); $('relayIn').select(); }, 30);
+}
+$('relayEdit').addEventListener('click', () => {
+  if ($('relayForm').classList.contains('hide')) openRelayForm(''); else $('relayForm').classList.add('hide');
+});
+$('relayForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const raw = $('relayIn').value.trim();
+  const u = new URL(location.href); u.searchParams.delete('relay'); u.searchParams.delete('host');
+  if (!raw) { store.set('relay', null); store.set('last', null); location.replace(u); return; }   // back to default
+  const base = normRelay(raw);
+  if (!base) { $('relayErr').textContent = 'That doesn’t look like an address (example: 203.0.113.5:8080).'; return; }
+  if (mixedContent(base)) { $('relayErr').textContent = 'This page is HTTPS, so the relay must be https:// too.'; return; }
+  $('relayGo').disabled = true; $('relayErr').textContent = 'Checking ' + base + '…';
+  const ok = await probeRelay(base);
+  $('relayGo').disabled = false;
+  if (!ok) { $('relayErr').textContent = 'No RemoteShare relay answered at ' + base + '.'; return; }
+  store.set('relay', base); store.set('last', null);
+  location.replace(u);
+});
+function toggleStats(on) { statsEl.classList.toggle('hide', !on); $('btnStats').classList.toggle('on', on); $('optStats').checked = on; store.set('stats', on ? '1' : '0'); }
+$('btnStats').addEventListener('click', () => toggleStats(statsEl.classList.contains('hide')));
+$('optStats').addEventListener('change', (e) => toggleStats(e.target.checked));
+function updateAudioBtn() {
+  const muted = video.muted;
+  $('mute').style.display = muted ? '' : 'none'; $('waves').style.display = muted ? 'none' : '';
+  $('btnAudio').classList.toggle('warn', muted);
+  $('btnAudio').title = muted ? 'Sound is off — click to unmute' : 'Mute';
+}
+$('btnAudio').addEventListener('click', () => { autoMuted = false; video.muted = !video.muted; if (!video.muted) video.play().catch(() => {}); updateAudioBtn(); });
+const btnFull = $('btnFull');
+btnFull.addEventListener('click', async () => {
+  if (!document.fullscreenElement) {
+    try { await document.documentElement.requestFullscreen?.(); await navigator.keyboard?.lock?.(); } catch (e) {}
+  } else document.exitFullscreen?.();
+});
 document.addEventListener('fullscreenchange', () => btnFull.classList.toggle('on', !!document.fullscreenElement));
-
-// keep video focused when tapping controls, so the physical keyboard keeps working
+// Keep focus on the video when tapping controls, so the physical keyboard keeps working.
 document.addEventListener('mousedown', (e) => { if (e.target.closest('.nofocus')) e.preventDefault(); });
-// click outside a popover closes it
 document.addEventListener('mousedown', (e) => { if (!e.target.closest('.pop') && !e.target.closest('#tools')) closeAll(); });
 
-/* ---------- live stats ---------- */
+/* ---------------- live stats ---------------- */
 let lastBytes = 0, lastTs = 0;
-function fmtRate(kbps) { return kbps >= 1000 ? (kbps/1000).toFixed(1) + ' Mbps' : kbps + ' kbps'; }
+const fmtRate = (kbps) => kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : kbps + ' kbps';
 (async function pollStats() {
-  if (pc && pc.connectionState === 'connected') {
+  if (pc && phase === 'connected' && !statsEl.classList.contains('hide')) {
     try {
-      const stats = await pc.getStats(); let fps = 0, kbps = 0, rtt = 0;
+      const stats = await pc.getStats();
+      let fps = 0, kbps = 0, rtt = 0, pairId = null; const byId = new Map();
       stats.forEach(r => {
+        byId.set(r.id, r);
         if (r.type === 'inbound-rtp' && r.kind === 'video') {
           fps = Math.round(r.framesPerSecond || 0);
-          if (lastTs) kbps = Math.round((r.bytesReceived - lastBytes) * 8 / (r.timestamp - lastTs));
+          if (lastTs && r.timestamp > lastTs) kbps = Math.round((r.bytesReceived - lastBytes) * 8 / (r.timestamp - lastTs));
           lastBytes = r.bytesReceived; lastTs = r.timestamp;
         }
-        if (r.type === 'candidate-pair' && r.nominated && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000);
+        if (r.type === 'transport' && r.selectedCandidatePairId) pairId = r.selectedCandidatePairId;
       });
-      statsEl.textContent = `${video.videoWidth}×${video.videoHeight}   ${fps} fps   ${fmtRate(kbps)}   ${rtt} ms`;
+      let pair = pairId && byId.get(pairId);
+      if (!pair) stats.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r; });
+      let route = '';
+      if (pair) {
+        if (pair.currentRoundTripTime != null) rtt = Math.round(pair.currentRoundTripTime * 1000);
+        const lc = byId.get(pair.localCandidateId);
+        route = lc ? (lc.candidateType === 'relay' ? 'via TURN' : 'direct') : '';
+      }
+      statsEl.textContent = `${video.videoWidth}×${video.videoHeight}  ${fps} fps  ${fmtRate(kbps)}  ${rtt} ms  ${route}`;
     } catch (e) {}
   }
   setTimeout(pollStats, 1000);
 })();
 
-/* ---------- boot ---------- */
+/* ---------------- boot ---------------- */
 (async function init() {
-  try { const r = await fetch('/config'); const j = await r.json(); if (j.iceServers && j.iceServers.length) ICE = j.iceServers; } catch (e) {}
+  buildHotkeys(); buildOSK(); updateAudioBtn(); setControlUI();
+  toggleStats(store.get('stats') === '1');
+  RELAY = await chooseRelay();
+  if (!RELAY) { setStatus('Relay not set', 'bad'); showCard(false); openRelayForm(''); return; }
+  if (mixedContent(RELAY)) {
+    setStatus('Relay blocked', 'bad'); showCard(false);
+    openRelayForm('This page is HTTPS, so the browser blocks the plain-HTTP relay ' + relayLabel() + '. Use an https:// relay (see README) or open this page over http://.');
+    return;
+  }
   connectSignal();
 })();
 </script>

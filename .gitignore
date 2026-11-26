@@ -13,6 +13,7 @@ env/
 
 # Runtime logs (background host)
 host.log
+host.log.old
 host.err
 
 # OS / editor

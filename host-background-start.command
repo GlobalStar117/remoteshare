@@ -1,8 +1,8 @@
 #!/bin/bash
-# RemoteShare — run the HOST fully in the BACKGROUND (no window, no Dock icon).
-# Installs a macOS LaunchAgent that launches host.py, keeps it alive, and starts
-# it again automatically at login. Logs go to host.log / host.err in this folder.
-#   Start : double-click this file
+# RemoteShare — run the HOST in the BACKGROUND on macOS (no window, no Dock icon).
+# Installs a LaunchAgent that starts host.py, keeps it alive, and starts it
+# again at every login. Logs go to host.log / host.err in this folder.
+#   Start : double-click this file (flags pass through, e.g. --no-audio)
 #   Stop  : double-click host-background-stop.command
 set -e
 cd "$(dirname "$0")"
@@ -10,18 +10,14 @@ DIR="$(pwd)"
 LABEL="com.remoteshare.host"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
-PY="$(command -v python3.12 || command -v python3 || true)"
-if [ -z "$PY" ]; then
-  echo "ERROR: Python 3 not found. Install it first:  brew install python@3.12"
-  read -r -p "Press Return to close." _; exit 1
-fi
+./start-host.command --setup-only
 
-if [ ! -d .venv ]; then
-  echo "[setup] First run — creating virtualenv and installing dependencies…"
-  "$PY" -m venv .venv
-  ./.venv/bin/pip install --quiet --upgrade pip
-  ./.venv/bin/pip install --quiet -r requirements.txt
-fi
+EXTRA=""
+for a in "$@"; do
+  a="${a//&/&amp;}"; a="${a//</&lt;}"; a="${a//>/&gt;}"
+  EXTRA="$EXTRA    <string>$a</string>
+"
+done
 
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST" <<EOF
@@ -34,10 +30,11 @@ cat > "$PLIST" <<EOF
   <array>
     <string>$DIR/.venv/bin/python</string>
     <string>$DIR/host.py</string>
-  </array>
+$EXTRA  </array>
   <key>WorkingDirectory</key><string>$DIR</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
   <key>StandardOutPath</key><string>$DIR/host.log</string>
   <key>StandardErrorPath</key><string>$DIR/host.err</string>
 </dict>
@@ -46,7 +43,7 @@ EOF
 
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load -w "$PLIST"
-sleep 1
+sleep 2
 echo "[host] Running in the background — no window, no Dock icon."
 echo "[host] Logs:  $DIR/host.log   (errors: $DIR/host.err)"
 echo "[host] It also restarts automatically at login."
@@ -56,4 +53,8 @@ if launchctl list | grep -q "$LABEL"; then
 else
   echo "[host] WARNING: not listed — check $DIR/host.err"
 fi
+echo
+./.venv/bin/python host.py --show-password
+echo "Viewers need this password. (Change it: ./.venv/bin/python host.py --new-password,"
+echo "then run this file again.)"
 read -r -p "Press Return to close this window (the host keeps running)." _
