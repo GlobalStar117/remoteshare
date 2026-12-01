@@ -1,0 +1,7 @@
+# downloaded models (fetched automatically on first run)
+models/
+*.part
+
+# your saved voiceprints - personal, keep local
+voices.json
+voices.json.tmp
