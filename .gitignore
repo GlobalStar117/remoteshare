@@ -11,8 +11,17 @@ dist/
 venv/
 env/
 
+# Runtime logs (background host)
+host.log
+host.log.old
+host.err
+
 # OS / editor
 .DS_Store
 *.swp
 .idea/
 .vscode/
+
+# Relay service (server side)
+.venv-relay/
+relay-run.sh

@@ -1,7 +1,13 @@
-av>=11.0
+# RemoteShare host (macOS / Windows). Needs Python 3.10+.
+# The launchers (start-host.command / start-host.bat) install these for you.
+# The relay box needs only:  pip install aiohttp
+aiortc>=1.13
+aiohttp>=3.9
 mss>=9.0
-numpy>=1.24
 pynput>=1.7
+numpy>=1.24
 sounddevice>=0.4
-websockets>=12.0
-pygame>=2.5
+# Windows: capture the host's own sound output (WASAPI loopback)
+soundcard>=0.4.4; sys_platform == "win32"
+# Windows: fast screen capture straight from the GPU (DXGI Desktop Duplication)
+dxcam>=0.3; sys_platform == "win32"
