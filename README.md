@@ -135,6 +135,10 @@ The relay's own page also becomes `https://remote.example.com/`.
     image*, or **Save**. Over HTTPS it's copied directly.
   - **Spreadsheet cells:** copying them puts both text and a picture on the
     clipboard; the text is used.
+  - **Compressed losslessly for the trip:** usually WebP, about 30–40% smaller
+    than PNG for screenshots. It's pixel-identical on arrival and becomes a
+    normal PNG on the other clipboard. Images with transparency are sent
+    unchanged.
   - Images up to 30 MB. Turn sharing off in Settings, or on the host with
     `--no-clipboard`.
 - **Quality (Settings):**

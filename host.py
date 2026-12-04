@@ -1559,6 +1559,28 @@ def dib_to_bgra(dib):
     return out
 
 
+def bgra_to_webp(img):
+    """Lossless WebP: pixel-exact, ~40% smaller than PNG for screenshots,
+    ~25% for photos. The fastest effort level compresses about as well."""
+    import av
+    fr = VideoFrame.from_ndarray(np.ascontiguousarray(img), format="bgra")
+    c = av.CodecContext.create("libwebp", "w")
+    c.width, c.height, c.pix_fmt = fr.width, fr.height, "bgra"
+    c.options = {"lossless": "1", "compression_level": "1"}
+    return b"".join(bytes(p) for p in c.encode(fr)) + b"".join(bytes(p) for p in c.encode(None))
+
+
+def smallest_lossless(img, png):
+    """-> (bytes, mime): lossless WebP when clearly smaller, else the PNG."""
+    try:
+        webp = bgra_to_webp(img)
+    except Exception:  # noqa: BLE001  (no libwebp in this build)
+        webp = None
+    if webp and len(webp) < 0.9 * len(png):
+        return webp, "image/webp"
+    return png, "image/png"
+
+
 def bgra_to_dib(img):
     """BGRA array -> CF_DIB (32-bit, bottom-up). Transparent parts become white,
     as apps reading CF_DIB ignore alpha (they'd show black otherwise)."""
@@ -1924,14 +1946,14 @@ class Session:
             self.send_audio()
 
     # ---- images on the clipboard (both ways), over the "bulk" channel ----
-    def send_image(self, png):
+    def send_image(self, data, mime="image/png"):
         ch = self.bulk
         if ch is None or ch.readyState != "open":
             return
-        iid, n = secrets.token_hex(4), max(1, -(-len(png) // CLIP_CHUNK))
+        iid, n = secrets.token_hex(4), max(1, -(-len(data) // CLIP_CHUNK))
         for i in range(n):
-            part = png[i * CLIP_CHUNK:(i + 1) * CLIP_CHUNK]
-            ch.send(json.dumps({"t": "img", "id": iid, "i": i, "n": n, "mime": "image/png",
+            part = data[i * CLIP_CHUNK:(i + 1) * CLIP_CHUNK]
+            ch.send(json.dumps({"t": "img", "id": iid, "i": i, "n": n, "mime": mime,
                                 "d": base64.b64encode(part).decode("ascii")}))
 
     def on_bulk(self, raw):
@@ -2165,18 +2187,22 @@ class Host:
                 pass
 
     async def share_image(self, kind, data):
-        """An image was copied on the host: make it PNG (off the event loop)
-        and send it to every viewer that shares the clipboard."""
-        try:
+        """An image was copied on the host: compress it (losslessly, off the
+        event loop) and send it to every viewer that shares the clipboard."""
+        def prepare():
             if kind == "png":
                 end = data.rfind(b"IEND")             # Windows pads clipboard memory
                 png = data[:end + 8] if end > 0 else data
+                img = image_to_bgra(png)
             else:
-                png = await asyncio.get_running_loop().run_in_executor(
-                    None, lambda: bgra_to_png(dib_to_bgra(data) if kind == "dib" else image_to_bgra(data)))
+                img = dib_to_bgra(data) if kind == "dib" else image_to_bgra(data)
+                png = bgra_to_png(img)
+            return smallest_lossless(img, png)
+        try:
+            blob, mime = await asyncio.get_running_loop().run_in_executor(None, prepare)
             for s in list(self.sessions.values()):
                 if s.connected and not s.closed and s.clip_on:
-                    s.send_image(png)
+                    s.send_image(blob, mime)
         except Exception as e:  # noqa: BLE001
             log("couldn't share the copied image:", e)
         finally:

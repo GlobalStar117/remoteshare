@@ -910,7 +910,7 @@ async function finishPaste(text, image) {
   if (image && canControl() && bulk && bulk.readyState === 'open') {
     // An image: upload it to the host clipboard, wait until it's there, then paste.
     toast('Sending image to the host…', null, null, { sticky: true });
-    const r = await sendImageToHost(image);
+    const r = await sendImageToHost(await compressForSend(image));
     if (!r.ok) { toast('Couldn’t paste the image: ' + r.error); return; }
     $('toast').classList.add('hide');
     hostClipboard = null;
@@ -981,7 +981,39 @@ function onBulk(raw) {
 }
 function canWriteImages() { return window.isSecureContext && !!navigator.clipboard && typeof window.ClipboardItem === 'function'; }
 async function copyImageLocally(blob) {
-  await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })]);
+  const png = await toPng(blob);               // clipboards take PNG
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+}
+// Lossless compression for the trip (WebP: ~25-40% smaller than PNG), checked
+// pixel by pixel; anything not clearly smaller or not exact is sent as-is.
+function makeCanvas(w, h) {
+  if (typeof OffscreenCanvas === 'function') return new OffscreenCanvas(w, h);
+  const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
+}
+function canvasToBlob(c, type, quality) {
+  return c.convertToBlob ? c.convertToBlob({ type, quality }) : new Promise(res => c.toBlob(res, type, quality));
+}
+async function decodePixels(blob) {
+  const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const c = makeCanvas(bmp.width, bmp.height), x = c.getContext('2d');
+  x.drawImage(bmp, 0, 0);
+  return { c, data: x.getImageData(0, 0, bmp.width, bmp.height).data };
+}
+async function compressForSend(blob) {
+  if (blob.size < 64 * 1024 || typeof createImageBitmap !== 'function') return blob;
+  try {
+    const { c, data } = await decodePixels(blob);
+    for (let i = 3; i < data.length; i += 4) if (data[i] !== 255) return blob;   // transparency: keep exact
+    const webp = await canvasToBlob(c, 'image/webp', 1);                          // quality 1 = lossless
+    if (!webp || webp.type !== 'image/webp' || webp.size > blob.size * 0.9) return blob;
+    const back = (await decodePixels(webp)).data;
+    for (let i = 0; i < data.length; i++) if (back[i] !== data[i]) return blob;   // not lossless here
+    return webp;
+  } catch (e) { return blob; }
+}
+async function toPng(blob) {
+  if (!blob.type || blob.type === 'image/png') return blob;
+  return canvasToBlob((await decodePixels(blob)).c, 'image/png');
 }
 async function onHostImage(blob) {
   hostClipboard = null;                        // the host clipboard no longer holds our text
@@ -1005,7 +1037,10 @@ $('imgclipCopy').addEventListener('click', async () => {
   try { await copyImageLocally($('imgclip')._blob); toast('Image copied'); $('imgclip').classList.add('hide'); }
   catch (e) { toast('The browser refused: ' + (e.message || e)); }
 });
-$('imgclipSave').addEventListener('click', () => { saveBlob($('imgclip')._blob, fileName(new Date(), '_clipboard', 'png')); toast('Image saved to Downloads'); });
+$('imgclipSave').addEventListener('click', async () => {
+  saveBlob(await toPng($('imgclip')._blob), fileName(new Date(), '_clipboard', 'png'));
+  toast('Image saved to Downloads');
+});
 $('imgclipClose').addEventListener('click', () => $('imgclip').classList.add('hide'));
 
 /* ---------------- control channel ---------------- */
