@@ -13,6 +13,9 @@ host sign their WebRTC offer/answer with a key derived from it, so the relay
     python host.py --new-password       # rotate the password
     python host.py --view-only          # screen only, ignore mouse/keyboard
 
+Ctrl+Alt+B (Cmd+Alt+B on macOS) opens a browser only the person at this
+computer can see -- it is left out of the shared screen (needs pywebview).
+
 macOS: grant Screen Recording + Accessibility (+ Microphone for audio) to the
 app that runs this (Terminal, or python for the background agent).
 Windows: nothing to grant; run as administrator to control admin windows.
@@ -26,10 +29,12 @@ import concurrent.futures
 import fractions
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import platform
 import queue
+import re
 import secrets
 import signal
 import socket
@@ -48,6 +53,11 @@ IS_WIN = SYSTEM == "Windows"
 OS_NAME = "mac" if IS_MAC else "windows" if IS_WIN else "linux"
 HERE = Path(__file__).resolve().parent
 
+# The private-browser child (--private-window) is a visible GUI app, so it must
+# NOT be turned into a background accessory below.
+IS_PRIVATE_WINDOW = "--private-window" in sys.argv[1:]
+PRIVATE_HOTKEY_DEFAULT = "<cmd>+<alt>+b" if IS_MAC else "<ctrl>+<alt>+b"
+
 if IS_WIN:
     # Physical pixels everywhere: without this, scaled displays (125%, 150%...)
     # make capture and mouse coordinates disagree.
@@ -60,7 +70,7 @@ if IS_WIN:
         except Exception:
             pass
 
-if IS_MAC:
+if IS_MAC and not IS_PRIVATE_WINDOW:
     # No Dock icon: declare this process a background accessory BEFORE
     # pynput/Quartz turn it into a foreground GUI app. Injection still works.
     try:
@@ -2520,6 +2530,12 @@ def parse():
     p.add_argument("--capture", choices=("auto", "dxgi", "gdi"), default="auto",
                    help="Windows screen capture: DXGI (fast, GPU) with GDI fallback, or GDI only")
     p.add_argument("--log", default=None, help="append output to this file")
+    p.add_argument("--private-browser", action=argparse.BooleanOptionalAction, default=True,
+                   help="a hotkey opens a browser only the host sees, hidden from viewers "
+                        "(--no-private-browser to disable)")
+    p.add_argument("--private-hotkey", default=PRIVATE_HOTKEY_DEFAULT,
+                   help="hotkey that shows/hides the private browser (default: %(default)s)")
+    p.add_argument("--private-window", action="store_true", help=argparse.SUPPRESS)
     if IS_WIN:
         p.add_argument("--background", choices=("start", "stop", "status"),
                        help="run hidden + at login (start), or stop it")
@@ -2596,6 +2612,330 @@ async def watch_stop(stop_evt):
     log("stopping")
 
 
+# ---- private browser (a window only the host sees) -------------------------
+#
+# A web browser the host operator can use while sharing the screen, that the
+# shared stream never captures. The trick: a window can ask the OS to be left
+# out of screen capture while still being drawn locally --
+#   Windows: SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+#   macOS:   NSWindow.sharingType = NSWindowSharingNone
+# Both are enforced by the compositor against *other* processes' captures
+# (DXGI/GDI on Windows, CGWindowListCreateImage -- what mss uses -- on macOS),
+# so the host's own capture excludes it. You can only set this on a window your
+# process owns, so the browser runs here, in a separate child process started
+# by the hotkey, which owns -- and hides -- its own windows.
+
+HOME_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RemoteShare - Private browser</title>
+<style>
+ :root{color-scheme:dark} *{box-sizing:border-box}
+ body{margin:0;font:15px/1.5 -apple-system,"Segoe UI",system-ui,sans-serif;background:#0b0d12;
+   color:#e8ecf5;min-height:100vh;display:flex;flex-direction:column;align-items:center;
+   justify-content:center;padding:24px}
+ .card{width:100%;max-width:640px}
+ h1{font-size:26px;margin:0 0 6px} .sub{color:#9aa4b8;margin:0 0 22px}
+ form{display:flex;gap:8px;margin:0 0 14px}
+ input{flex:1;height:46px;border-radius:10px;border:1px solid #2a2f3a;background:#11131a;color:#e8ecf5;
+   padding:0 14px;font-size:15px;outline:none} input:focus{border-color:#4c7dff}
+ input:disabled{opacity:.5}
+ button{height:46px;padding:0 18px;border:0;border-radius:10px;background:#4c7dff;color:#fff;
+   font-size:15px;font-weight:600;cursor:pointer} button:disabled{opacity:.5;cursor:default}
+ .pill{display:inline-flex;align-items:center;gap:8px;padding:7px 13px;border-radius:999px;
+   font-size:13px;font-weight:600;margin-bottom:20px}
+ .ok{background:#0e2a1b;color:#7CFFB2;border:1px solid #1c5438}
+ .warn{background:#2c0f12;color:#ff9ba3;border:1px solid #5e2026}
+ .dot{width:9px;height:9px;border-radius:50%;background:currentColor}
+ .links a{color:#9fb4ff;text-decoration:none;margin-right:16px;font-size:14px}
+ .note{color:#6b7488;font-size:13px;margin-top:18px}
+ kbd{background:#1b1f29;border:1px solid #2a2f3a;border-radius:6px;padding:2px 7px;font-size:12px}
+</style></head>
+<body><div id="__rs_home"></div>
+<div class="card">
+ <div id="status" class="pill warn"><span class="dot"></span><span id="statustext">Checking.</span></div>
+ <h1>Private browser</h1>
+ <p class="sub">Only this computer can see this window. It is never part of the shared screen.</p>
+ <form id="go"><input id="url" placeholder="Search or type a web address" autofocus spellcheck="false"><button id="goBtn">Open</button></form>
+ <div class="links">
+   <a href="#" data-u="https://mail.google.com">Gmail</a>
+   <a href="#" data-u="https://drive.google.com">Drive</a>
+   <a href="#" data-u="https://github.com">GitHub</a>
+   <a href="#" data-u="https://duckduckgo.com">Search</a>
+ </div>
+ <p class="note" id="hint">Logins are kept for next time. This window is hidden from everyone watching.</p>
+</div>
+<script>
+ function api(){ return (window.pywebview && window.pywebview.api) || null; }
+ function nav(u){ var a=api(); if(a) a.nav(u); }
+ function setStatus(){
+   var a=api(); if(!a){ setTimeout(setStatus,200); return; }
+   a.status().then(function(s){
+     var el=document.getElementById('status'), t=document.getElementById('statustext'),
+         u=document.getElementById('url'), b=document.getElementById('goBtn');
+     if(s.mode==='exclude'){el.className='pill ok';t.textContent='Hidden from the shared screen';}
+     else if(s.mode==='monitor'){el.className='pill ok';t.textContent='Hidden (shows as a blank area to viewers)';}
+     else if(s.mode==='unknown'){setTimeout(setStatus,250);return;}
+     else{el.className='pill warn';t.textContent='WARNING: could not hide this window - do not type secrets';
+          u.disabled=true;b.disabled=true;
+          document.getElementById('hint').textContent='This window may be visible to viewers.';}
+   });
+ }
+ window.addEventListener('pywebviewready', setStatus); setTimeout(setStatus,400);
+ document.getElementById('go').addEventListener('submit', function(e){
+   e.preventDefault(); nav(document.getElementById('url').value); });
+ Array.prototype.forEach.call(document.querySelectorAll('.links a'), function(a){
+   a.addEventListener('click', function(e){ e.preventDefault(); nav(a.dataset.u); }); });
+</script></body></html>"""
+
+# Injected into every site after it loads: a slim bar (back/forward/reload/home
+# + address) and a nudge to keep pop-ups (logins) inside this one hidden window.
+TOOLBAR_JS = r"""(function(){
+  if(document.getElementById('__rs_home')) return;           // the home page has its own UI
+  try{ window.open=function(u){ if(u) location.href=u; return window; }; }catch(e){}
+  document.addEventListener('click',function(e){
+    var a=e.target&&e.target.closest&&e.target.closest('a[target]'); if(a) a.removeAttribute('target');
+  },true);
+  if(document.getElementById('__rs_bar')) return;
+  function el(t){return document.createElement(t);}
+  var bar=el('div'); bar.id='__rs_bar'; var s=bar.style;
+  s.position='fixed';s.top='0';s.left='0';s.right='0';s.height='38px';s.zIndex='2147483647';
+  s.display='flex';s.alignItems='center';s.gap='6px';s.padding='0 8px';s.background='#11131a';
+  s.borderBottom='1px solid #2a2f3a';s.boxShadow='0 1px 8px rgba(0,0,0,.45)';
+  s.font='13px -apple-system,Segoe UI,system-ui,sans-serif';
+  function btn(txt,fn){var b=el('button');b.textContent=txt;var x=b.style;x.cursor='pointer';x.border='0';
+    x.background='#222733';x.color='#e8ecf5';x.height='26px';x.minWidth='32px';x.borderRadius='6px';
+    x.fontSize='15px';b.onmousedown=function(e){e.preventDefault();};b.onclick=fn;return b;}
+  bar.appendChild(btn('☰', function(){ var a=window.pywebview&&window.pywebview.api; if(a) a.home(); }));
+  bar.appendChild(btn('◀', function(){ history.back(); }));
+  bar.appendChild(btn('▶', function(){ history.forward(); }));
+  bar.appendChild(btn('↻', function(){ location.reload(); }));
+  var inp=el('input'); var i=inp.style; i.flex='1';i.height='26px';i.borderRadius='6px';
+  i.border='1px solid #2a2f3a';i.background='#0b0d12';i.color='#e8ecf5';i.padding='0 10px';
+  i.fontSize='13px';i.outline='none'; inp.value=location.href; inp.spellcheck=false;
+  inp.addEventListener('keydown',function(e){ if(e.key==='Enter'){ var a=window.pywebview&&window.pywebview.api;
+    if(a) a.nav(inp.value); } });
+  inp.addEventListener('focus',function(){ inp.select(); });
+  bar.appendChild(inp);
+  var tag=el('span'); tag.textContent='PRIVATE'; var g=tag.style; g.color='#7CFFB2';g.fontWeight='700';
+  g.fontSize='11px';g.letterSpacing='.5px';g.padding='0 4px'; bar.appendChild(tag);
+  document.documentElement.appendChild(bar);
+  if(document.body){ document.body.style.marginTop='38px'; }
+})();"""
+
+
+def _private_profile_dir():
+    d = CONF_DIR / "private-browser"
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+def _hotkey_label(hk):
+    names = {"ctrl": "Ctrl", "alt": "Alt", "cmd": "Cmd", "shift": "Shift", "super": "Win"}
+    out = []
+    for p in hk.split("+"):
+        p = p.strip().strip("<>")
+        out.append(names.get(p.lower(), p.upper() if len(p) == 1 else p.capitalize()))
+    return "+".join(out)
+
+
+def run_private_window(args):
+    """Child process (--private-window): a real browser window the host can use
+    that the shared screen never captures. Owns its own window, so it can mark
+    it 'exclude from capture', and runs the GUI loop on this process's main
+    thread. Needs pywebview (optional)."""
+    try:
+        import webview
+    except Exception:
+        log("private browser needs pywebview:  pip install pywebview"
+            + ("  (and the Microsoft Edge WebView2 runtime)" if IS_WIN else ""))
+        return
+
+    state = {"mode": "unknown"}          # exclude | monitor | none | unknown
+
+    def normalize(u):
+        u = (u or "").strip()
+        if not u:
+            return None
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", u) or u.startswith(("about:", "data:")):
+            return u
+        if re.match(r"^localhost(:\d+)?(/|$)", u) or re.match(r"^127\.0\.0\.1", u):
+            return "http://" + u
+        if " " not in u and "." in u and not u.startswith("."):
+            return "https://" + u
+        return "https://duckduckgo.com/?q=" + urllib.parse.quote(u)
+
+    class Api:
+        def __init__(self):
+            self.window = None
+
+        def status(self):
+            return state
+
+        def home(self):
+            if self.window is not None:
+                self.window.load_html(HOME_HTML)
+            return True
+
+        def nav(self, u):
+            if state["mode"] in ("none", "unknown"):
+                return {"ok": False, "error": "not-hidden"}
+            t = normalize(u)
+            if t and self.window is not None:
+                self.window.load_url(t)
+            return {"ok": bool(t), "url": t}
+
+    api = Api()
+    window = webview.create_window(
+        "RemoteShare - PRIVATE (hidden from viewers)", html=HOME_HTML,
+        js_api=api, width=1180, height=820, min_size=(640, 420))
+    api.window = window
+
+    def inject(_=None):
+        try:
+            window.evaluate_js(TOOLBAR_JS)
+        except Exception:  # noqa: BLE001
+            pass
+    window.events.loaded += inject
+
+    if IS_WIN:
+        def tagger():
+            import ctypes
+            from ctypes import wintypes
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            EXCLUDE, MONITOR = 0x11, 0x01
+            pid = k32.GetCurrentProcessId()
+            proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            while True:
+                seen = {"any": False, "mode": "none"}
+
+                def cb(hwnd, _lp):
+                    wpid = wintypes.DWORD()
+                    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+                    if wpid.value == pid and u32.IsWindowVisible(hwnd):
+                        seen["any"] = True
+                        if u32.SetWindowDisplayAffinity(hwnd, EXCLUDE):
+                            seen["mode"] = "exclude"
+                        elif u32.SetWindowDisplayAffinity(hwnd, MONITOR) and seen["mode"] == "none":
+                            seen["mode"] = "monitor"
+                    return True
+                try:
+                    u32.EnumWindows(proto(cb), 0)
+                except Exception:  # noqa: BLE001
+                    pass
+                # Only decide once we've actually found our own visible window,
+                # so the page keeps showing "checking" until then (never a false
+                # "not hidden" during the moment before the window exists).
+                if seen["any"] and (seen["mode"] != "none" or state["mode"] == "unknown"):
+                    state["mode"] = seen["mode"]
+                time.sleep(0.2)
+        threading.Thread(target=tagger, name="private-affinity", daemon=True).start()
+    elif IS_MAC:
+        def on_shown():
+            try:
+                from AppKit import NSApplication
+                from Foundation import NSTimer
+            except Exception as e:  # noqa: BLE001
+                state["mode"] = "none"
+                log("private browser: can't hide the window (%s)" % e)
+                return
+            app = NSApplication.sharedApplication()
+
+            def apply(_timer=None):
+                mode = "none"
+                for w in app.windows():
+                    try:
+                        w.setSharingType_(0)               # NSWindowSharingNone
+                        if w.sharingType() == 0:
+                            mode = "exclude"
+                    except Exception:  # noqa: BLE001
+                        pass
+                if mode != "none" or state["mode"] == "unknown":
+                    state["mode"] = mode
+            apply()
+            # Re-apply so any login pop-up window is hidden the moment it opens.
+            NSTimer.scheduledTimerWithTimeInterval_repeats_block_(0.3, True, apply)
+        window.events.shown += on_shown
+    else:
+        state["mode"] = "none"
+
+    try:
+        webview.start(private_mode=False, storage_path=_private_profile_dir())
+    except TypeError:
+        webview.start()
+
+
+class PrivateBrowser:
+    """Host side: a global hotkey toggles the private browser child process."""
+
+    def __init__(self, hotkey, log_path):
+        self.hotkey = hotkey
+        self.log_path = log_path
+        self.proc = None
+        self.listener = None
+        self.lock = threading.Lock()
+
+    def _alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def toggle(self):
+        with self.lock:
+            if self._alive():
+                try:
+                    self.proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.proc = None
+                log("private browser: closed")
+                return
+            if importlib.util.find_spec("webview") is None:
+                log("private browser needs pywebview:  pip install pywebview"
+                    + ("  (and the Microsoft Edge WebView2 runtime)" if IS_WIN else ""))
+                return
+            exe = sys.executable
+            if IS_WIN:
+                pyw = Path(sys.executable).with_name("pythonw.exe")
+                if pyw.exists():
+                    exe = str(pyw)
+            argv = [exe, str(HERE / "host.py"), "--private-window"]
+            if self.log_path:
+                argv += ["--log", self.log_path]
+            kw = {}
+            if IS_WIN:
+                kw["creationflags"] = 0x08000000           # CREATE_NO_WINDOW
+            try:
+                self.proc = subprocess.Popen(argv, **kw)
+                log("private browser: opened (hidden from viewers)")
+            except Exception as e:  # noqa: BLE001
+                log("couldn't open the private browser:", e)
+
+    def start(self):
+        try:
+            from pynput import keyboard
+            self.listener = keyboard.GlobalHotKeys({self.hotkey: self.toggle})
+            self.listener.daemon = True
+            self.listener.start()
+            log("private browser: press %s for a browser only you can see" % _hotkey_label(self.hotkey))
+        except Exception as e:  # noqa: BLE001
+            log("couldn't set the private-browser hotkey \"%s\" (%s)" % (self.hotkey, e))
+
+    def stop(self):
+        if self.listener is not None:
+            try:
+                self.listener.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        with self.lock:
+            if self._alive():
+                try:
+                    self.proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+            self.proc = None
+
+
 async def main_async(args, name, key, host_id):
     host = Host(args, name, key, host_id)
     stop_evt = asyncio.Event()
@@ -2628,6 +2968,9 @@ def main():
     args = parse()
     if args.log:
         redirect_log(args.log)
+    if args.private_window:                    # child process: just the browser window
+        run_private_window(args)
+        return
     if IS_WIN and getattr(args, "background", None):
         windows_background(args.background, passthrough_args())
         return
@@ -2705,8 +3048,14 @@ def main():
                                else "GDI" if IS_WIN else "macOS screen capture"))
     print("   audio    : %s" % (args.audio_source if args.audio else "off"))
     print("   control  : %s" % ("VIEW ONLY" if args.view_only else "mouse + keyboard"))
+    print("   private  : %s" % ("%s opens a browser only you see" % _hotkey_label(args.private_hotkey)
+                                if args.private_browser else "off"))
     print("=" * 60, flush=True)
 
+    pb = None
+    if args.private_browser:
+        pb = PrivateBrowser(args.private_hotkey, args.log)
+        pb.start()
     try:
         while True:
             try:
@@ -2718,6 +3067,8 @@ def main():
                 log("crashed (%s: %s); restarting in 5s" % (e.__class__.__name__, e))
                 time.sleep(5)
     finally:
+        if pb is not None:
+            pb.stop()
         lock.release()
 
 

@@ -11,3 +11,7 @@ sounddevice>=0.4
 soundcard>=0.4.4; sys_platform == "win32"
 # Windows: fast screen capture straight from the GPU (DXGI Desktop Duplication)
 dxcam>=0.3; sys_platform == "win32"
+# Private browser (a window viewers can't see). Optional: the host runs fine
+# without it; the hotkey just prints an install hint. Windows also needs the
+# Edge WebView2 runtime (present on Win11 and most Win10).
+pywebview>=4.4
