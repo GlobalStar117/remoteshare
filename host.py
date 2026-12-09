@@ -2019,6 +2019,36 @@ class Session:
             elif st in ("failed", "closed"):
                 await self.close()
 
+    def _become_dtls_server(self):
+        """Advertise setup:passive so the host is the DTLS *server* and the
+        browser is the DTLS client that sends the ClientHello.
+
+        aiortc, as the answerer, defaults to the DTLS client role. On some hosts
+        the ClientHello aiortc emits is silently dropped by the browser's DTLS
+        server, so ICE connects but the handshake never completes and the viewer
+        is stuck on "Connecting". A browser's ClientHello is always well-formed
+        and aiortc's server accepts it, so flipping the role fixes those hosts.
+        Must run after setRemoteDescription + addTrack and before createAnswer:
+        createAnswer copies each transport's _role into the SDP, and
+        setLocalDescription then applies it."""
+        transports = set()
+        for coll in (self.pc.getSenders(), self.pc.getReceivers()):
+            for item in coll:
+                t = getattr(item, "transport", None)
+                if t is not None:
+                    transports.add(t)
+        sctp = getattr(self.pc, "sctp", None)
+        if sctp is not None and getattr(sctp, "transport", None) is not None:
+            transports.add(sctp.transport)
+        n = 0
+        for t in transports:
+            # only flip while still negotiating; never touch an open transport
+            if getattr(t, "_role", None) in ("auto", "client"):
+                t._role = "server"
+                n += 1
+        if n:
+            log("DTLS: host will be the server (browser sends the ClientHello)")
+
     async def negotiate(self, offer_sdp):
         if VIDEO["codec"] == "h264":
             prefer_h264(self.pc)            # VP8 remains the fallback (e.g. Firefox without H.264)
@@ -2031,6 +2061,8 @@ class Session:
             self.audio = AudioTrack(self.host.sources)
             self.pc.addTrack(self.audio)
             self.host.spawn(self.start_audio())
+        if not self.args.dtls_client:
+            self._become_dtls_server()
         answer = await self.pc.createAnswer()
         await self.pc.setLocalDescription(answer)     # waits for ICE gathering
         return self.pc.localDescription.sdp
@@ -2681,6 +2713,11 @@ def parse():
     p.add_argument("--debug-webrtc", action="store_true",
                    help="print aiortc/aioice's own ICE + DTLS handshake logs, to diagnose "
                         "viewers that get stuck on 'Connecting'")
+    p.add_argument("--dtls-client", action="store_true",
+                   help="let the host be the DTLS client (old behaviour). By default the "
+                        "host is the DTLS server so the browser drives the handshake; some "
+                        "hosts' DTLS ClientHello is silently rejected by the browser, which "
+                        "leaves viewers stuck on 'Connecting' with ICE already connected")
     p.add_argument("--log", default=None, help="append output to this file")
     p.add_argument("--private-browser", action=argparse.BooleanOptionalAction, default=True,
                    help="a hotkey opens a browser only the host sees, hidden from viewers "
