@@ -141,29 +141,17 @@ def _patch_aioice_turn():
 
         # 2) deliver inbound Data indications to the receiver (channel-data and
         #    STUN responses keep their original handling).
-        _rx = [0]
-
-        def _rxlog(kind, n, peer):
-            _rx[0] += 1
-            if _rx[0] <= 12 or _rx[0] % 200 == 0:
-                log("[relay-rx #%d] %s %d bytes from %s" % (_rx[0], kind, n, peer))
-
         def datagram_received(self, data, addr):
             if len(data) >= 4 and T.is_channel_data(data):
                 channel, length = _struct.unpack("!HH", data[0:4])
                 if len(data) >= length + 4 and self.receiver is not None:
                     peer = self.channel_to_peer.get(channel)
                     if peer:
-                        _rxlog("channel-data", length, peer)
                         self.receiver.datagram_received(data[4:4 + length], peer)
-                    else:
-                        _rxlog("channel-data DROPPED (no channel %d)" % channel,
-                               length, addr)
                 return
             try:
                 message = S.parse_message(data)
             except ValueError:
-                _rxlog("non-STUN DROPPED", len(data), addr)
                 return
             if (message.message_class in (S.Class.RESPONSE, S.Class.ERROR)
                     and message.transaction_id in self.transactions):
@@ -175,17 +163,9 @@ def _patch_aioice_turn():
                   and "XOR-PEER-ADDRESS" in message.attributes
                   and self.receiver is not None):
                 peer = message.attributes["XOR-PEER-ADDRESS"]
-                payload = message.attributes["DATA"]
                 if any(p[0] == peer[0] for p in self.peer_to_channel):
-                    _rxlog("data-indication", len(payload), peer)
-                    self.receiver.datagram_received(payload, peer)
-                else:
-                    _rxlog("data-indication DROPPED (no permission for %s; have %s)"
-                           % (peer[0], [p[0] for p in self.peer_to_channel]),
-                           len(payload), peer)
-            elif message.message_method == S.Method.DATA:
-                _rxlog("data-indication MALFORMED (attrs=%s)"
-                       % list(message.attributes), len(data), addr)
+                    self.receiver.datagram_received(
+                        message.attributes["DATA"], peer)
 
         T.TurnClientMixin.datagram_received = datagram_received
         log("patched aioice %s: relay Data indications now accepted "
