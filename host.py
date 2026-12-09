@@ -2591,6 +2591,9 @@ def parse():
     p.add_argument("--turn-tcp", action="store_true",
                    help="reach the TURN server over TCP (try this if this host's network "
                         "blocks or throttles UDP, so viewers get stuck on 'Connecting')")
+    p.add_argument("--debug-webrtc", action="store_true",
+                   help="print aiortc/aioice's own ICE + DTLS handshake logs, to diagnose "
+                        "viewers that get stuck on 'Connecting'")
     p.add_argument("--log", default=None, help="append output to this file")
     p.add_argument("--private-browser", action=argparse.BooleanOptionalAction, default=True,
                    help="a hotkey opens a browser only the host sees, hidden from viewers "
@@ -3036,6 +3039,15 @@ def main():
     if IS_WIN and getattr(args, "background", None):
         windows_background(args.background, passthrough_args())
         return
+    if args.debug_webrtc:
+        import logging
+        h = logging.StreamHandler(sys.stdout)
+        h.setFormatter(logging.Formatter("[wrtc] %(name)s: %(message)s"))
+        for nm in ("aiortc", "aioice"):
+            lg = logging.getLogger(nm)
+            lg.setLevel(logging.DEBUG)
+            lg.addHandler(h)
+        log("WebRTC debug logging ON (aiortc + aioice)")
 
     conf = load_conf()
     changed = False
