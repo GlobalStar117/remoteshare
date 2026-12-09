@@ -2948,11 +2948,22 @@ def run_private_window(args):
             + ("  (and the Microsoft Edge WebView2 runtime)" if IS_WIN else ""))
         log("  import error: %r" % e)
         return
+    try:
+        import importlib.metadata as _md
+        _pyver = _md.version("pywebview")
+    except Exception:  # noqa: BLE001
+        _pyver = getattr(webview, "__version__", "?")
     log("private window: starting (pywebview %s, python %s, %s)"
-        % (getattr(webview, "__version__", "?"), sys.version.split()[0],
-           sys.platform))
+        % (_pyver, sys.version.split()[0], sys.platform))
 
     state = {"mode": "unknown"}          # exclude | monitor | none | unknown
+    win = {"w": None}                    # holds the Window WITHOUT putting it on
+    #                                      the js_api: pywebview serialises the api
+    #                                      object, and a Window attribute makes it
+    #                                      recurse into the native WebView2 control
+    #                                      ("maximum recursion depth exceeded" /
+    #                                      "CoreWebView2 ... UI thread"), which
+    #                                      crashes the bridge so no window appears.
 
     def normalize(u):
         u = (u or "").strip()
@@ -2967,23 +2978,20 @@ def run_private_window(args):
         return "https://duckduckgo.com/?q=" + urllib.parse.quote(u)
 
     class Api:
-        def __init__(self):
-            self.window = None
-
         def status(self):
             return state
 
         def home(self):
-            if self.window is not None:
-                self.window.load_html(HOME_HTML)
+            if win["w"] is not None:
+                win["w"].load_html(HOME_HTML)
             return True
 
         def nav(self, u):
             if state["mode"] in ("none", "unknown"):
                 return {"ok": False, "error": "not-hidden"}
             t = normalize(u)
-            if t and self.window is not None:
-                self.window.load_url(t)
+            if t and win["w"] is not None:
+                win["w"].load_url(t)
             return {"ok": bool(t), "url": t}
 
     api = Api()
@@ -2996,7 +3004,7 @@ def run_private_window(args):
         log("private browser: could not create the window:\n"
             + traceback.format_exc())
         return
-    api.window = window
+    win["w"] = window
 
     def inject(_=None):
         try:
