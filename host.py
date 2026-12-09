@@ -2155,6 +2155,17 @@ class Session:
         if self.connected:
             log("viewer %s disconnected" % self.vid[:6])
 
+    async def bye_close(self):
+        """The viewer's signalling socket dropped before this session finished
+        connecting. Don't tear a handshake down for a brief relay blip or a
+        viewer that reconnects with a new id -- the DTLS handshake happens while
+        we're still 'connecting', and killing it there is what leaves the viewer
+        stuck. Give it time to reach 'connected'; close only if it never does."""
+        await asyncio.sleep(12)
+        if not self.connected and not self.closed:
+            log("viewer %s left before connecting" % self.vid[:6])
+            await self.close()
+
 
 # ---- relay connection ------------------------------------------------------
 def config_url(signal_ws_url):
@@ -2394,7 +2405,7 @@ class Host:
                             elif t == "bye":
                                 s = self.sessions.get(str(data.get("from")))
                                 if s is not None and not s.connected:
-                                    self.spawn(s.close())
+                                    self.spawn(s.bye_close())
                             elif t == "error" and data.get("reason") == "name-taken":
                                 log("the relay already has a different host named \"%s\"; "
                                     "start this one with --name <other-name>" % self.name)
