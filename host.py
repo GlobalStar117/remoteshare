@@ -2705,6 +2705,10 @@ def parse():
     p.add_argument("--private-hotkey", default=PRIVATE_HOTKEY_DEFAULT,
                    help="hotkey that shows/hides the private browser (default: %(default)s)")
     p.add_argument("--private-window", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--private-no-hide", action="store_true",
+                   help="TEST ONLY: open the private browser without hiding it from "
+                        "capture, to check whether the window renders at all "
+                        "(while on, viewers CAN see it)")
     if IS_WIN:
         p.add_argument("--background", choices=("start", "stop", "status"),
                        help="run hidden + at login (start), or stop it")
@@ -3027,7 +3031,11 @@ def run_private_window(args):
             pass
     window.events.loaded += inject
 
-    if IS_WIN:
+    if getattr(args, "private_no_hide", False):
+        state["mode"] = "none"
+        log("private browser: NOT hiding from capture (--private-no-hide TEST mode; "
+            "viewers CAN see this window)")
+    elif IS_WIN:
         def tagger():
             import ctypes
             from ctypes import wintypes
@@ -3038,6 +3046,7 @@ def run_private_window(args):
             EXCLUDE, MONITOR = 0x11, 0x01
             pid = k32.GetCurrentProcessId()
             proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            logged = {"done": False}
             while True:
                 seen = {"any": False, "mode": "none"}
 
@@ -3060,6 +3069,9 @@ def run_private_window(args):
                 # "not hidden" during the moment before the window exists).
                 if seen["any"] and (seen["mode"] != "none" or state["mode"] == "unknown"):
                     state["mode"] = seen["mode"]
+                    if not logged["done"]:
+                        logged["done"] = True
+                        log("private browser: capture-hide = %s" % seen["mode"])
                 time.sleep(0.2)
         threading.Thread(target=tagger, name="private-affinity", daemon=True).start()
     elif IS_MAC:
