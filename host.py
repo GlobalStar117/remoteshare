@@ -2907,6 +2907,35 @@ def _hotkey_label(hk):
     return "+".join(out)
 
 
+def _parse_win_hotkey(hk):
+    """Turn '<ctrl>+<alt>+b' into (modifiers, virtual-key) for RegisterHotKey."""
+    mods_by_name = {"ctrl": 0x0002, "control": 0x0002, "alt": 0x0001,
+                    "shift": 0x0004, "cmd": 0x0008, "super": 0x0008, "win": 0x0008}
+    fkeys = {"f%d" % i: 0x70 + (i - 1) for i in range(1, 25)}
+    special = {"space": 0x20, "enter": 0x0D, "return": 0x0D, "tab": 0x09,
+               "esc": 0x1B, "escape": 0x1B, "ins": 0x2D, "insert": 0x2D,
+               "del": 0x2E, "delete": 0x2E, "home": 0x24, "end": 0x23}
+    mods = 0
+    vk = None
+    for part in hk.split("+"):
+        p = part.strip().strip("<>").lower()
+        if not p:
+            continue
+        if p in mods_by_name:
+            mods |= mods_by_name[p]
+        elif p in fkeys:
+            vk = fkeys[p]
+        elif p in special:
+            vk = special[p]
+        elif len(p) == 1:
+            vk = ord(p.upper())          # VK code == ASCII of the uppercase letter/digit
+        else:
+            raise ValueError("unsupported key %r" % p)
+    if vk is None:
+        raise ValueError("no main key in hotkey %r" % hk)
+    return mods, vk
+
+
 def run_private_window(args):
     """Child process (--private-window): a real browser window the host can use
     that the shared screen never captures. Owns its own window, so it can mark
@@ -3062,6 +3091,7 @@ class PrivateBrowser:
         self.log_path = log_path
         self.proc = None
         self.listener = None
+        self._win_tid = None
         self.lock = threading.Lock()
 
     def _alive(self):
@@ -3111,6 +3141,69 @@ class PrivateBrowser:
                     logf.close()
 
     def start(self):
+        # On Windows the OS RegisterHotKey API is far more reliable than
+        # pynput's keyboard hook (which can silently fail to match a
+        # modifier+letter combo); fall back to pynput if it can't be used.
+        if IS_WIN and self._start_win_hotkey():
+            return
+        self._start_pynput_hotkey()
+
+    def _start_win_hotkey(self):
+        import queue
+        import ctypes
+        from ctypes import wintypes
+        try:
+            mods, vk = _parse_win_hotkey(self.hotkey)
+        except Exception as e:  # noqa: BLE001
+            log("can't use hotkey %r on Windows (%s); trying key listener"
+                % (self.hotkey, e))
+            return False
+        ready = queue.Queue()
+
+        def runner():
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            self._win_tid = k32.GetCurrentThreadId()
+            MOD_NOREPEAT = 0x4000
+            if not user32.RegisterHotKey(None, 1, mods | MOD_NOREPEAT, vk):
+                ready.put(ctypes.get_last_error())
+                return
+            ready.put(0)
+            WM_HOTKEY = 0x0312
+            msg = wintypes.MSG()
+            try:
+                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    if msg.message == WM_HOTKEY:
+                        try:
+                            self.toggle()
+                        except Exception as e:  # noqa: BLE001
+                            log("private browser hotkey error: %r" % e)
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            finally:
+                user32.UnregisterHotKey(None, 1)
+
+        t = threading.Thread(target=runner, name="private-hotkey", daemon=True)
+        t.start()
+        self.listener = t
+        try:
+            err = ready.get(timeout=3)
+        except queue.Empty:
+            err = -1
+        if err == 0:
+            log("private browser: press %s for a browser only you can see"
+                % _hotkey_label(self.hotkey))
+            return True
+        if err == 1409:            # ERROR_HOTKEY_ALREADY_REGISTERED
+            log("the hotkey %s is already in use by another app; choose another "
+                "with --private-hotkey" % _hotkey_label(self.hotkey))
+        else:
+            log("native hotkey registration failed (error %s); trying key listener"
+                % err)
+        self._win_tid = None
+        return False
+
+    def _start_pynput_hotkey(self):
         try:
             from pynput import keyboard
             self.listener = keyboard.GlobalHotKeys({self.hotkey: self.toggle})
@@ -3121,7 +3214,15 @@ class PrivateBrowser:
             log("couldn't set the private-browser hotkey \"%s\" (%s)" % (self.hotkey, e))
 
     def stop(self):
-        if self.listener is not None:
+        if self._win_tid:
+            try:
+                import ctypes
+                ctypes.WinDLL("user32").PostThreadMessageW(
+                    self._win_tid, 0x0012, 0, 0)        # WM_QUIT
+            except Exception:  # noqa: BLE001
+                pass
+            self._win_tid = None
+        elif self.listener is not None and hasattr(self.listener, "stop"):
             try:
                 self.listener.stop()
             except Exception:  # noqa: BLE001
