@@ -2705,10 +2705,16 @@ def parse():
     p.add_argument("--private-hotkey", default=PRIVATE_HOTKEY_DEFAULT,
                    help="hotkey that shows/hides the private browser (default: %(default)s)")
     p.add_argument("--private-window", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--private-hide-mode", choices=("exclude", "monitor", "off"),
+                   default="exclude",
+                   help="how the private browser is hidden from viewers: 'exclude' "
+                        "(invisible in the capture; best, but breaks the window's "
+                        "rendering on some machines), 'monitor' (you see it normally, "
+                        "viewers see a black box where it is), or 'off' (not hidden). "
+                        "Try 'monitor' if the window never appears with 'exclude'.")
     p.add_argument("--private-no-hide", action="store_true",
-                   help="TEST ONLY: open the private browser without hiding it from "
-                        "capture, to check whether the window renders at all "
-                        "(while on, viewers CAN see it)")
+                   help="shortcut for --private-hide-mode off (TEST ONLY: viewers CAN "
+                        "see the window)")
     if IS_WIN:
         p.add_argument("--background", choices=("start", "stop", "status"),
                        help="run hidden + at login (start), or stop it")
@@ -3031,11 +3037,16 @@ def run_private_window(args):
             pass
     window.events.loaded += inject
 
-    if getattr(args, "private_no_hide", False):
+    hide_mode = "off" if getattr(args, "private_no_hide", False) \
+        else getattr(args, "private_hide_mode", "exclude")
+
+    if hide_mode == "off":
         state["mode"] = "none"
-        log("private browser: NOT hiding from capture (--private-no-hide TEST mode; "
+        log("private browser: NOT hiding from capture (hide-mode off; "
             "viewers CAN see this window)")
     elif IS_WIN:
+        affinity = 0x11 if hide_mode == "exclude" else 0x01   # EXCLUDE vs MONITOR
+
         def tagger():
             import ctypes
             from ctypes import wintypes
@@ -3043,22 +3054,19 @@ def run_private_window(args):
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
             u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
-            EXCLUDE, MONITOR = 0x11, 0x01
             pid = k32.GetCurrentProcessId()
             proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
             logged = {"done": False}
             while True:
-                seen = {"any": False, "mode": "none"}
+                seen = {"any": False, "ok": False}
 
                 def cb(hwnd, _lp):
                     wpid = wintypes.DWORD()
                     u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
                     if wpid.value == pid and u32.IsWindowVisible(hwnd):
                         seen["any"] = True
-                        if u32.SetWindowDisplayAffinity(hwnd, EXCLUDE):
-                            seen["mode"] = "exclude"
-                        elif u32.SetWindowDisplayAffinity(hwnd, MONITOR) and seen["mode"] == "none":
-                            seen["mode"] = "monitor"
+                        if u32.SetWindowDisplayAffinity(hwnd, affinity):
+                            seen["ok"] = True
                     return True
                 try:
                     u32.EnumWindows(proto(cb), 0)
@@ -3067,11 +3075,14 @@ def run_private_window(args):
                 # Only decide once we've actually found our own visible window,
                 # so the page keeps showing "checking" until then (never a false
                 # "not hidden" during the moment before the window exists).
-                if seen["any"] and (seen["mode"] != "none" or state["mode"] == "unknown"):
-                    state["mode"] = seen["mode"]
+                if seen["any"]:
+                    mode = hide_mode if seen["ok"] else "none"
+                    if mode != "none" or state["mode"] == "unknown":
+                        state["mode"] = mode
                     if not logged["done"]:
                         logged["done"] = True
-                        log("private browser: capture-hide = %s" % seen["mode"])
+                        log("private browser: capture-hide = %s (%s)"
+                            % (mode, "applied" if seen["ok"] else "FAILED to apply"))
                 time.sleep(0.2)
         threading.Thread(target=tagger, name="private-affinity", daemon=True).start()
     elif IS_MAC:
@@ -3120,9 +3131,10 @@ def run_private_window(args):
 class PrivateBrowser:
     """Host side: a global hotkey toggles the private browser child process."""
 
-    def __init__(self, hotkey, log_path):
+    def __init__(self, hotkey, log_path, hide_mode="exclude"):
         self.hotkey = hotkey
         self.log_path = log_path
+        self.hide_mode = hide_mode
         self.proc = None
         self.listener = None
         self._win_tid = None
@@ -3150,7 +3162,8 @@ class PrivateBrowser:
                 pyw = Path(sys.executable).with_name("pythonw.exe")
                 if pyw.exists():
                     exe = str(pyw)
-            argv = [exe, str(HERE / "host.py"), "--private-window"]
+            argv = [exe, str(HERE / "host.py"), "--private-window",
+                    "--private-hide-mode", self.hide_mode]
             kw = {}
             if IS_WIN:
                 kw["creationflags"] = 0x08000000           # CREATE_NO_WINDOW
@@ -3399,7 +3412,7 @@ def main():
 
     pb = None
     if args.private_browser:
-        pb = PrivateBrowser(args.private_hotkey, args.log)
+        pb = PrivateBrowser(args.private_hotkey, args.log, args.private_hide_mode)
         pb.start()
     try:
         while True:
