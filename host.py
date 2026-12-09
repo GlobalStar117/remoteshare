@@ -2956,6 +2956,14 @@ def run_private_window(args):
     log("private window: starting (pywebview %s, python %s, %s)"
         % (_pyver, sys.version.split()[0], sys.platform))
 
+    if IS_WIN:
+        # WebView2's GPU path renders a blank/black window on some machines
+        # (notably Snapdragon/Windows-on-ARM, and when the window is excluded
+        # from capture). Software rendering is reliable and this browser is
+        # light. Must be set before WebView2 starts.
+        os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                              "--disable-gpu --disable-gpu-compositing")
+
     state = {"mode": "unknown"}          # exclude | monitor | none | unknown
     win = {"w": None}                    # holds the Window WITHOUT putting it on
     #                                      the js_api: pywebview serialises the api
@@ -3005,6 +3013,12 @@ def run_private_window(args):
             + traceback.format_exc())
         return
     win["w"] = window
+
+    try:
+        window.events.shown += lambda: log("private browser: window shown")
+        window.events.closed += lambda: log("private browser: window was closed")
+    except Exception:  # noqa: BLE001
+        pass
 
     def inject(_=None):
         try:
