@@ -230,14 +230,31 @@ python relay.py --turn turn:<public-ip>:3478 --turn-user USER --turn-pass PASS
 # or, with coturn's use-auth-secret / static-auth-secret (credentials expire):
 python relay.py --turn turn:<public-ip>:3478 --turn-secret SECRET
 ```
-`--stun none` advertises no STUN server, which is fine on a LAN.
+When you set `--turn`, the relay hands clients **three** things, so a connection
+has more than one way to succeed:
+- a **STUN** server on the TURN host itself (reachable, so it never stalls ICE),
+  which lets the two sides connect **directly** and skip the relay entirely —
+  this covers most NATs, even when TURN relaying is misconfigured;
+- the **TURN** server over **UDP** (fast, preferred);
+- the same **TURN over TCP** (`?transport=tcp`), for browsers on networks that
+  drop UDP.
 
-**TCP fallback.** Some networks (VPNs, hotspots, offices, some routers) let the
-connection set up but drop or throttle the UDP video, which shows up as
-"Connected" with a black picture. The viewer notices when no picture arrives
-and reconnects **over TCP through the same TURN server**. For that, the TURN
-server's TCP port (3478) must be open, which coturn does by default. You can
-force it per browser in Settings → Network route → *Always TCP*.
+Turn these off with `--no-turn-stun` / `--no-turn-tcp`; add your public `--stun`
+on top with `--with-stun`. `--stun none` advertises no STUN at all (fine on LAN).
+
+**Stuck on "Connecting" across the internet?** The host needs a working path to
+the TURN/STUN server. On host start-up it now prints what it got, e.g.
+`ICE from relay: 2 server(s); TURN=…; STUN=…`. If that line says `TURN=none`, the
+host can't reach the relay's `/config`. If it has TURN but viewers still hang,
+the host's own network may be dropping **UDP** to the TURN server — start the
+host with **`--turn-tcp`** to reach TURN over TCP instead. (The browser does
+this by itself; the host, via aiortc, uses one transport, so it needs the flag.)
+
+**TCP fallback (black picture).** Some networks let the connection set up but
+drop or throttle the UDP video — "Connected" with a black picture. The viewer
+notices and reconnects **over TCP through the same TURN server** (its TCP port
+3478 must be open, which coturn does by default). You can force it per browser
+in Settings → Network route → *Always TCP*.
 
 ## Host options
 
@@ -256,6 +273,7 @@ force it per browser in Settings → Network route → *Always TCP*.
 | `--clipboard` / `--no-clipboard` | on | share copied text both ways |
 | `--encoder` | auto | `auto`, `hardware` (any GPU encoder), `software` (x264) or `vp8` (the old encoder) |
 | `--capture` | auto | Windows: `auto` = DXGI with GDI fallback, or `gdi` |
+| `--turn-tcp` | off | reach the TURN server over TCP (if this host's network blocks UDP) |
 | `--private-browser` / `--no-private-browser` | on | hotkey for a browser only the host sees (see below) |
 | `--private-hotkey` | `Ctrl+Alt+B` (macOS: `Cmd+Alt+B`) | key combo that shows/hides it |
 | `--log FILE` | — | append output to a file |

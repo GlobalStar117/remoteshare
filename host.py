@@ -2169,12 +2169,44 @@ def viewer_url(signal_ws_url):
     return config_url(signal_ws_url)[:-len("config")]
 
 
+def _ice_urls(server):
+    u = server.urls
+    return [str(x) for x in (u if isinstance(u, (list, tuple)) else [u])]
+
+
+def describe_ice(servers):
+    urls = [u for s in servers for u in _ice_urls(s)]
+    turn = [u for u in urls if u.lower().startswith(("turn:", "turns:"))]
+    stun = [u for u in urls if u.lower().startswith(("stun:", "stuns:"))]
+    return "%d server(s); TURN=%s; STUN=%s" % (
+        len(servers),
+        ", ".join(turn) if turn else "none (viewers on other networks will fail)",
+        ", ".join(stun) if stun else "none")
+
+
+def prefer_tcp_turn(servers):
+    """aiortc uses only the FIRST TURN url it sees, so to make it pick a TCP/TLS
+    transport (for a host whose network drops UDP to the TURN server) we move
+    the TCP/TLS turn urls ahead of the UDP ones."""
+    out = []
+    for s in servers:
+        urls = _ice_urls(s)
+        if any(u.lower().startswith(("turn:", "turns:")) for u in urls):
+            tcp = [u for u in urls if u.lower().startswith("turns:") or "transport=tcp" in u.lower()]
+            if tcp:
+                rest = [u for u in urls if u not in tcp]
+                s = RTCIceServer(urls=tcp + rest, username=s.username, credential=s.credential)
+        out.append(s)
+    return out
+
+
 class Host:
     def __init__(self, args, name, key, host_id):
         self.args, self.name, self.key, self.host_id = args, name, key, host_id
         self.sessions = {}
         self.ice = [RTCIceServer(urls=[DEFAULT_STUN])]
         self.ice_at = 0.0
+        self._ice_logged = False
         self.seen = collections.deque(maxlen=512)
         self.failures = collections.deque()
         self.tasks = set()
@@ -2249,19 +2281,35 @@ class Host:
     async def refresh_ice(self, http, force=False):
         if not force and time.monotonic() - self.ice_at < 600:
             return
-        try:
-            async with http.get(config_url(self.args.signal),
-                                timeout=aiohttp.ClientTimeout(total=5)) as r:
-                data = await r.json(content_type=None)
+        last = None
+        for attempt in range(3 if force else 1):
+            try:
+                async with http.get(config_url(self.args.signal),
+                                    timeout=aiohttp.ClientTimeout(total=5)) as r:
+                    data = await r.json(content_type=None)
+            except Exception as e:  # noqa: BLE001
+                last = e
+                if force and attempt < 2:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            if not isinstance(data.get("iceServers"), list):     # unexpected body
+                break
             servers = [RTCIceServer(urls=s["urls"], username=s.get("username"),
                                     credential=s.get("credential"))
-                       for s in data.get("iceServers", []) if s.get("urls")]
-            if isinstance(data.get("iceServers"), list):     # [] = LAN only, fine
-                self.ice = servers
-                self.ice_at = time.monotonic()
-        except Exception as e:  # noqa: BLE001
-            if not self.ice_at:
-                log("couldn't fetch ICE config (%s); using STUN only" % e.__class__.__name__)
+                       for s in data["iceServers"] if s.get("urls")]       # [] = LAN only, fine
+            if getattr(self.args, "turn_tcp", False):
+                servers = prefer_tcp_turn(servers)
+            self.ice = servers
+            self.ice_at = time.monotonic()
+            if force or not self._ice_logged:
+                self._ice_logged = True
+                log("ICE from relay: " + describe_ice(servers))
+            return
+        if force or not self._ice_logged:
+            self._ice_logged = True
+            log("couldn't fetch ICE config from %s (%s); using STUN only — viewers on "
+                "other networks may not connect. Is the relay reachable from this host?"
+                % (config_url(self.args.signal), last.__class__.__name__ if last else "bad reply"))
 
     def locked_out(self):
         now = time.monotonic()
@@ -2529,6 +2577,9 @@ def parse():
                         "encoder; software = x264; vp8 = the old VP8 encoder")
     p.add_argument("--capture", choices=("auto", "dxgi", "gdi"), default="auto",
                    help="Windows screen capture: DXGI (fast, GPU) with GDI fallback, or GDI only")
+    p.add_argument("--turn-tcp", action="store_true",
+                   help="reach the TURN server over TCP (try this if this host's network "
+                        "blocks or throttles UDP, so viewers get stuck on 'Connecting')")
     p.add_argument("--log", default=None, help="append output to this file")
     p.add_argument("--private-browser", action=argparse.BooleanOptionalAction, default=True,
                    help="a hotkey opens a browser only the host sees, hidden from viewers "

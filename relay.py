@@ -24,12 +24,22 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import pathlib
 import secrets
 import ssl
 import time
 
-from aiohttp import web, WSMsgType
+from aiohttp import http_exceptions, web, WSMsgType
+
+
+class _DropScannerNoise(logging.Filter):
+    """A public port gets constant junk from internet scanners (HTTP/2 prefaces,
+    TLS probes...). Drop the malformed-request tracebacks they trigger; keep
+    every real error."""
+    def filter(self, record):
+        exc = record.exc_info[1] if record.exc_info else None
+        return not isinstance(exc, http_exceptions.BadHttpMessage)
 
 HERE = pathlib.Path(__file__).parent
 MAX_MSG = 256 * 1024
@@ -89,11 +99,24 @@ async def index(request):
     return resp
 
 
+def stun_from_turn(url):
+    """A STUN URI on the same host:port as a TURN URI. That host is reachable
+    (the TURN server answered), so advertising it never stalls ICE gathering,
+    unlike a public STUN the host might not reach. turn[s]:h:p[?..] -> stun:h:p"""
+    low = url.lower()
+    rest = url[6:] if low.startswith("turns:") else url[5:] if low.startswith("turn:") else None
+    return "stun:" + rest.split("?", 1)[0] if rest else None
+
+
 def ice_config():
     a = ARGS
-    stun = [{"urls": a.stun}] if a.stun and a.stun.lower() != "none" else []
+    has_stun = a.stun and a.stun.lower() != "none"
     if not a.turn:
-        return {"iceServers": stun}
+        # No TURN: STUN is all we can offer, so advertise the public one.
+        return {"iceServers": [{"urls": a.stun}] if has_stun else []}
+    # With TURN, only add the PUBLIC STUN on request (it may be unreachable and
+    # stall gathering); the reachable TURN-host STUN below is added by default.
+    ext_stun = [a.stun] if (a.with_stun and has_stun) else []
     if a.turn_secret:
         # coturn "use-auth-secret" (TURN REST API): credentials expire.
         user = "%d:remoteshare" % (int(time.time()) + a.turn_ttl)
@@ -101,12 +124,30 @@ def ice_config():
                                          hashlib.sha1).digest()).decode()
     else:
         user, cred = a.turn_user, a.turn_pass
-    servers = [{"urls": a.turn if len(a.turn) > 1 else a.turn[0],
-                "username": user, "credential": cred}]
-    # TURN-only by default: TURN already returns the reflexive address, and a
-    # STUN server the host can't reach makes aiortc stall ~5s gathering.
-    if a.with_stun:
-        servers = stun + servers
+
+    turn_urls = []
+    for u in a.turn:
+        turn_urls.append(u)
+        # A TCP sibling so a browser on a network that drops UDP can still relay.
+        # (aiortc uses only the first TURN url, so this is for the viewer side
+        # and is harmless to the host, which ignores the extra entry.)
+        if not a.no_turn_tcp and u.lower().startswith("turn:") and "transport=" not in u.lower():
+            turn_urls.append(u + ("&" if "?" in u else "?") + "transport=tcp")
+
+    # STUN lets the two sides try a DIRECT path and only relay through TURN when
+    # that fails. Default it to the TURN host (reachable), which helps the many
+    # NAT types that don't need a relay at all. --no-turn-stun turns it off.
+    stun_urls = list(ext_stun)
+    if not a.no_turn_stun:
+        d = stun_from_turn(a.turn[0])
+        if d and d not in stun_urls:
+            stun_urls.insert(0, d)
+
+    servers = []
+    if stun_urls:
+        servers.append({"urls": stun_urls if len(stun_urls) > 1 else stun_urls[0]})
+    servers.append({"urls": turn_urls if len(turn_urls) > 1 else turn_urls[0],
+                    "username": user, "credential": cred})
     return {"iceServers": servers}
 
 
@@ -229,11 +270,17 @@ def main():
                    help="coturn static-auth-secret: hand out expiring credentials")
     p.add_argument("--turn-ttl", type=int, default=24 * 3600)
     p.add_argument("--with-stun", action="store_true",
-                   help="also advertise STUN when TURN is set (default: TURN-only, "
-                        "because an unreachable STUN server stalls ICE gather ~5s)")
+                   help="also advertise the public --stun server (in addition to the "
+                        "reachable STUN derived from the TURN host)")
+    p.add_argument("--no-turn-stun", action="store_true",
+                   help="do not advertise a STUN server derived from the TURN host "
+                        "(by default one is added so direct connections can form)")
+    p.add_argument("--no-turn-tcp", action="store_true",
+                   help="do not add a TCP sibling for plain turn: URLs")
     p.add_argument("--cert", default=None, help="TLS certificate (PEM) to serve https/wss")
     p.add_argument("--key", default=None, help="TLS private key (PEM)")
     ARGS = p.parse_args()
+    logging.getLogger("aiohttp.server").addFilter(_DropScannerNoise())
 
     ssl_ctx = None
     if ARGS.cert:
