@@ -109,6 +109,73 @@ def log(*a):
     print("[host]", *a, flush=True)
 
 
+def _patch_aioice_turn():
+    """Make old aioice able to RECEIVE relayed data.
+
+    aioice < 0.11 is the newest that still supports Python 3.10, but it cannot
+    read data the TURN server hands back as a STUN "Data indication": its STUN
+    parser has no 0x0013 DATA attribute (so the payload is stripped while
+    parsing) and its TURN handler has no Data-indication branch. ICE's STUN
+    connectivity checks still pass -- so the connection looks "connected" -- but
+    the relayed DTLS/media is silently dropped and the viewer is stuck forever
+    on "Connecting". This backports the two fixes from aioice 0.13 at runtime.
+    No-op on aioice >= 0.11 (which already has them)."""
+    try:
+        import aioice
+        parts = tuple(int(x) for x in aioice.__version__.split(".")[:3])
+    except Exception:  # noqa: BLE001
+        return
+    if parts >= (0, 11, 0):
+        return
+    try:
+        import struct as _struct
+        from aioice import stun as S
+        import aioice.turn as T
+
+        # 1) teach the STUN parser the DATA (0x0013) attribute, else the payload
+        #    is discarded before any handler can see it.
+        if 0x0013 not in S.ATTRIBUTES_BY_TYPE:
+            entry = (0x0013, "DATA", S.pack_bytes, S.unpack_bytes)
+            S.ATTRIBUTES_BY_TYPE[0x0013] = entry
+            S.ATTRIBUTES_BY_NAME["DATA"] = entry
+
+        # 2) deliver inbound Data indications to the receiver (channel-data and
+        #    STUN responses keep their original handling).
+        def datagram_received(self, data, addr):
+            if len(data) >= 4 and T.is_channel_data(data):
+                channel, length = _struct.unpack("!HH", data[0:4])
+                if len(data) >= length + 4 and self.receiver is not None:
+                    peer = self.channel_to_peer.get(channel)
+                    if peer:
+                        self.receiver.datagram_received(data[4:4 + length], peer)
+                return
+            try:
+                message = S.parse_message(data)
+            except ValueError:
+                return
+            if (message.message_class in (S.Class.RESPONSE, S.Class.ERROR)
+                    and message.transaction_id in self.transactions):
+                self.transactions[message.transaction_id].response_received(
+                    message, addr)
+            elif (message.message_method == S.Method.DATA
+                  and message.message_class == S.Class.INDICATION
+                  and "DATA" in message.attributes
+                  and "XOR-PEER-ADDRESS" in message.attributes
+                  and self.receiver is not None):
+                peer = message.attributes["XOR-PEER-ADDRESS"]
+                if any(p[0] == peer[0] for p in self.peer_to_channel):
+                    self.receiver.datagram_received(
+                        message.attributes["DATA"], peer)
+
+        T.TurnClientMixin.datagram_received = datagram_received
+        log("patched aioice %s: relay Data indications now accepted "
+            "(upgrade to Python 3.11+ for aioice 0.13 to drop this)"
+            % aioice.__version__)
+    except Exception as e:  # noqa: BLE001
+        log("WARNING: could not patch aioice %s (%s); connections that need the "
+            "TURN relay may stay stuck on 'Connecting'" % (parts, e))
+
+
 # ---- password / auth -------------------------------------------------------
 def gen_password():
     s = "".join(secrets.choice(PASSWORD_ALPHABET) for _ in range(12))
@@ -3048,6 +3115,8 @@ def main():
             lg.setLevel(logging.DEBUG)
             lg.addHandler(h)
         log("WebRTC debug logging ON (aiortc + aioice)")
+
+    _patch_aioice_turn()
 
     conf = load_conf()
     changed = False

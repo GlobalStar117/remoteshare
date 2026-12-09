@@ -2,6 +2,14 @@
 # The launchers (start-host.command / start-host.bat) install these for you.
 # The relay box needs only:  pip install aiohttp
 aiortc>=1.13
+# aioice 0.10.2 (the newest that supports Python 3.10, pulled in by aiortc 1.15)
+# can't receive data the TURN server returns as a STUN "Data indication": ICE's
+# STUN checks pass so the connection looks "connected", but relayed DTLS/media is
+# silently dropped and the viewer is stuck on "Connecting". aioice 0.13 fixes it.
+# On Python 3.11+ we require 0.13; on 3.10 we stay on 0.10.2 and host.py patches
+# the two missing pieces at runtime (see _patch_aioice_turn). Upgrading the host
+# to Python 3.11+ is the clean long-term fix and drops the need for the patch.
+aioice>=0.13; python_version >= "3.11"
 aiohttp>=3.9
 mss>=9.0
 pynput>=1.7
