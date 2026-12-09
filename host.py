@@ -2914,10 +2914,14 @@ def run_private_window(args):
     thread. Needs pywebview (optional)."""
     try:
         import webview
-    except Exception:
+    except Exception as e:  # noqa: BLE001
         log("private browser needs pywebview:  pip install pywebview"
             + ("  (and the Microsoft Edge WebView2 runtime)" if IS_WIN else ""))
+        log("  import error: %r" % e)
         return
+    log("private window: starting (pywebview %s, python %s, %s)"
+        % (getattr(webview, "__version__", "?"), sys.version.split()[0],
+           sys.platform))
 
     state = {"mode": "unknown"}          # exclude | monitor | none | unknown
 
@@ -2954,9 +2958,15 @@ def run_private_window(args):
             return {"ok": bool(t), "url": t}
 
     api = Api()
-    window = webview.create_window(
-        "RemoteShare - PRIVATE (hidden from viewers)", html=HOME_HTML,
-        js_api=api, width=1180, height=820, min_size=(640, 420))
+    try:
+        window = webview.create_window(
+            "RemoteShare - PRIVATE (hidden from viewers)", html=HOME_HTML,
+            js_api=api, width=1180, height=820, min_size=(640, 420))
+    except Exception:  # noqa: BLE001
+        import traceback
+        log("private browser: could not create the window:\n"
+            + traceback.format_exc())
+        return
     api.window = window
 
     def inject(_=None):
@@ -3031,9 +3041,17 @@ def run_private_window(args):
         state["mode"] = "none"
 
     try:
-        webview.start(private_mode=False, storage_path=_private_profile_dir())
-    except TypeError:
-        webview.start()
+        try:
+            webview.start(private_mode=False, storage_path=_private_profile_dir())
+        except TypeError:
+            webview.start()
+    except Exception:  # noqa: BLE001
+        import traceback
+        log("private browser failed to open (GUI backend error -- on Windows "
+            "this is usually a missing Microsoft Edge WebView2 runtime):\n"
+            + traceback.format_exc())
+        return
+    log("private browser: window closed")
 
 
 class PrivateBrowser:
@@ -3069,16 +3087,28 @@ class PrivateBrowser:
                 if pyw.exists():
                     exe = str(pyw)
             argv = [exe, str(HERE / "host.py"), "--private-window"]
-            if self.log_path:
-                argv += ["--log", self.log_path]
             kw = {}
             if IS_WIN:
                 kw["creationflags"] = 0x08000000           # CREATE_NO_WINDOW
+            # The child has no console of its own, so capture its output to a
+            # file: otherwise a missing WebView2 runtime or a pywebview crash
+            # (the window silently never appears) leaves no trace to debug.
+            errlog = CONF_DIR / "private-browser.log"
             try:
-                self.proc = subprocess.Popen(argv, **kw)
-                log("private browser: opened (hidden from viewers)")
+                logf = open(errlog, "w", encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                logf = None
+            try:
+                self.proc = subprocess.Popen(
+                    argv, stdout=(logf or subprocess.DEVNULL),
+                    stderr=subprocess.STDOUT, **kw)
+                log("private browser: opening… if no window appears, see %s"
+                    % errlog)
             except Exception as e:  # noqa: BLE001
                 log("couldn't open the private browser:", e)
+            finally:
+                if logf is not None:
+                    logf.close()
 
     def start(self):
         try:
