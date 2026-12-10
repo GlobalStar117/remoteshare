@@ -279,7 +279,7 @@ in Settings → Network route → *Always TCP*.
 | `--no-download` | off | viewers may upload to the host but not download from it |
 | `--files-browse` | off | **exposes the whole machine** — viewers browse every folder and download any file (password-gated) |
 | `--no-files` | off | turn file transfer off entirely |
-| `--chat-ui` | off | open a chat **app window** on the host (chromeless, `127.0.0.1`, local only) |
+| `--chat-ui` / `--no-chat-ui` | on | open a chat **app window** on the host at startup (chromeless, `127.0.0.1`, local only) |
 
 ## File transfer
 Both directions are **on by default** (foreground or background) over a
@@ -314,11 +314,13 @@ control data channel — never in the shared video.
   Messages show sender avatars; the host's messages are tagged **HOST**.
 - **Host, in a terminal**: every message prints in the host's console, and the
   operator can type a line + Enter to reply to everyone (tagged Host).
-- **Host, an app window** (`--chat-ui`): opens a standalone, chromeless chat
-  window on the host (no tabs, no address bar — its own app window), served
-  locally on `127.0.0.1` and token-gated. A proper UI to read and send,
-  matching the viewer's design. In background mode, incoming messages still
-  appear in `host.log`.
+- **Host, an app window** (on by default): a standalone, chromeless chat window
+  opens on the host at startup (no tabs, no address bar — its own app window),
+  served locally on `127.0.0.1` and token-gated. It opens for foreground **and
+  background** starts, uses a stable port + token so a window reconnects after a
+  host restart (and won't spam duplicates), and falls back to logging the URL if
+  no Chromium browser (Edge/Chrome/Brave/Chromium) is present. Turn it off with
+  `--no-chat-ui`; the terminal chat and `host.log` still work either way.
 
 ## Video pipeline (speed)
 - **Capture (Windows):** DXGI Desktop Duplication, the same method Chrome

@@ -3065,9 +3065,10 @@ def parse():
                         "in a session shared with people you don't fully trust.")
     p.add_argument("--no-files", action="store_true",
                    help="turn file transfer off entirely (no upload, no download)")
-    p.add_argument("--chat-ui", action="store_true",
-                   help="open a chat app window on THIS computer (a chromeless, app-style "
-                        "window, local only) to read and type session chat")
+    p.add_argument("--chat-ui", action=argparse.BooleanOptionalAction, default=True,
+                   help="open a chat app window on THIS computer at startup (a chromeless, "
+                        "app-style window, local only) to read and type session chat "
+                        "(on by default; --no-chat-ui to disable)")
     if IS_WIN:
         p.add_argument("--background", choices=("start", "stop", "status"),
                        help="run hidden + at login (start), or stop it")
@@ -3220,15 +3221,35 @@ document.getElementById('f').addEventListener('submit',(e)=>{
 </script></body></html>"""
 
 
+def _chat_token():
+    """A token that stays the same across host restarts, so a chat window from a
+    previous run can reconnect instead of being orphaned."""
+    f = CONF_DIR / "chat-token"
+    try:
+        t = f.read_text(encoding="utf-8").strip()
+        if t:
+            return t
+    except OSError:
+        pass
+    t = secrets.token_urlsafe(9)
+    try:
+        CONF_DIR.mkdir(parents=True, exist_ok=True)
+        f.write_text(t, encoding="utf-8")
+    except OSError:
+        pass
+    return t
+
+
 class ChatUI:
     """A small chat page served on 127.0.0.1 (this machine only, token-gated) so
     the host operator has a real window to read and type session chat -- no GUI
     toolkit, and it runs inside the host's own asyncio loop."""
     def __init__(self, host):
         self.host = host
-        self.token = secrets.token_urlsafe(9)
+        self.token = _chat_token()
         self.runner = None
         self.url = None
+        self.port = None
         self.wss = set()
         self.history = collections.deque(maxlen=200)
 
@@ -3239,11 +3260,43 @@ class ChatUI:
         app.router.add_get("/ws", self._ws)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
-        site = web.TCPSite(self.runner, "127.0.0.1", 0)
-        await site.start()
-        port = next(iter(site._server.sockets)).getsockname()[1]
+        # A stable preferred port so an old window reconnects after a restart;
+        # fall back through a few, then to any free port.
+        port = None
+        for p in list(range(47011, 47021)) + [0]:
+            try:
+                site = web.TCPSite(self.runner, "127.0.0.1", p)
+                await site.start()
+                port = p or next(iter(site._server.sockets)).getsockname()[1]
+                break
+            except OSError:
+                continue
+        self.port = port
         self.url = "http://127.0.0.1:%d/?t=%s" % (port, self.token)
         return self.url
+
+    async def maybe_open(self):
+        """Open an app window -- unless one from a previous run just reconnected,
+        or we opened one moments ago (so a crash-restart loop can't spam windows)."""
+        await asyncio.sleep(2.0)
+        if self.wss:
+            log("chat window: already open (reconnected), %s" % self.url)
+            return
+        marker = CONF_DIR / "chat-window.at"
+        try:
+            if time.time() - marker.stat().st_mtime < 30:
+                log("chat window ready: %s" % self.url)
+                return
+        except OSError:
+            pass
+        if open_app_window(self.url):
+            log("chat window opened on this computer")
+        else:
+            log("chat window ready - open it on this computer: %s" % self.url)
+        try:
+            marker.write_text(str(time.time()), encoding="utf-8")
+        except OSError:
+            pass
 
     async def stop(self):
         if self.runner is not None:
@@ -3362,15 +3415,12 @@ async def main_async(args, name, key, host_id):
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop_evt.set)
     host.start_console_chat(asyncio.get_running_loop())
     chat_ui = None
-    if getattr(args, "chat_ui", False):
+    if getattr(args, "chat_ui", True):
         chat_ui = ChatUI(host)
         host.chat_ui = chat_ui
         try:
-            url = await chat_ui.start()
-            if open_app_window(url):
-                log("chat window opened on this computer")
-            else:
-                log("chat window ready - open it on this computer: %s" % url)
+            await chat_ui.start()
+            host.spawn(chat_ui.maybe_open())      # open a window unless one reconnects
         except Exception as e:  # noqa: BLE001
             log("chat window failed to start: %r" % e)
             chat_ui, host.chat_ui = None, None
@@ -3499,6 +3549,8 @@ def main():
         _fd = Path(args.files_dir).expanduser() if args.files_dir else default_files_dir()
         files_banner = "%s  (%s)" % (_fd, "upload only" if args.no_download else "upload + download")
     print("   files    : %s" % files_banner)
+    print("   chat     : %s" % ("app window on this computer (--no-chat-ui to disable)"
+                                if args.chat_ui else "terminal only"))
     if args.files_browse and not args.no_files:
         print("   WARNING  : --files-browse lets anyone with the password read ANY file on")
         print("              this machine. Don't use it in a session you share with others.")
