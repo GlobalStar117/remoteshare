@@ -97,6 +97,8 @@ PBKDF2_ITERATIONS = 150000         # must match viewer.html
 PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"   # no 0/o, 1/l/i
 MSS = getattr(mss, "MSS", None) or mss.mss
 
+_chat_exclude_hwnds = []   # HWNDs the capture loop should erase from each frame
+
 
 def log(*a):
     print("[host]", *a, flush=True)
@@ -898,6 +900,47 @@ class DxgiScreen:
                 pass
 
 
+def _erase_chat_from_frame(img, geom, sct):
+    """(Windows) Hide the chat window, grab the clean patch via GDI, show it
+    again, and composite the patch into *img* so viewers never see the window.
+    The hide/show lasts only for the small-area GDI grab (~2-5 ms)."""
+    hwnds = _chat_exclude_hwnds
+    if not hwnds or not IS_WIN:
+        return img
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    rect = wintypes.RECT()
+    for hwnd in hwnds:
+        if not u32.IsWindowVisible(hwnd):
+            continue
+        u32.GetWindowRect(hwnd, ctypes.byref(rect))
+        # clip to the captured monitor area
+        x1 = max(rect.left, geom["left"]) - geom["left"]
+        y1 = max(rect.top, geom["top"]) - geom["top"]
+        x2 = min(rect.right, geom["left"] + geom["width"]) - geom["left"]
+        y2 = min(rect.bottom, geom["top"] + geom["height"]) - geom["top"]
+        if x2 <= x1 or y2 <= y1:
+            continue
+        pw, ph = x2 - x1, y2 - y1
+        patch_geom = {"left": geom["left"] + x1, "top": geom["top"] + y1,
+                      "width": pw, "height": ph}
+        u32.ShowWindow(hwnd, 0)   # SW_HIDE
+        try:
+            shot = sct.grab(patch_geom)
+            patch = np.frombuffer(shot.raw, np.uint8).reshape(ph, pw, 4)
+            if img.flags.writeable:
+                img[y1:y1+ph, x1:x1+pw] = patch
+            else:
+                img = img.copy()
+                img[y1:y1+ph, x1:x1+pw] = patch
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            u32.ShowWindow(hwnd, 5)   # SW_SHOW
+    return img
+
+
 class ScreenTrack(MediaStreamTrack):
     """Captures one monitor on its own thread and always hands the encoder the
     NEWEST frame (no queue, so no added latency). Unchanged frames are skipped
@@ -1021,6 +1064,9 @@ class ScreenTrack(MediaStreamTrack):
                         raw = shot.raw
                         img = np.frombuffer(raw, np.uint8).reshape(shot.height, shot.width, 4)
                         changed, prev = prev is None or raw != prev, raw
+                    if _chat_exclude_hwnds:
+                        img = _erase_chat_from_frame(img, self.geom, sct)
+                        changed = True
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
                         frame, black = self._convert(img)
@@ -3388,15 +3434,10 @@ class ChatUI:
         self.set_capture_hidden(not self.capture_hidden)
 
     def set_capture_hidden(self, hidden):
-        """Apply or clear WDA_EXCLUDEFROMCAPTURE."""
-        if not self.chat_hwnds:
-            self.capture_hidden = hidden
-            return
-        import ctypes
+        """Toggle software-erase of the chat window from captured frames."""
+        global _chat_exclude_hwnds
         self.capture_hidden = hidden
-        affinity = 0x00000011 if hidden else 0x00000000  # WDA_EXCLUDEFROMCAPTURE / WDA_NONE
-        for hwnd in self.chat_hwnds:
-            ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, affinity)
+        _chat_exclude_hwnds = list(self.chat_hwnds) if hidden else []
         log("chat window: capture %s" % ("hidden" if hidden else "visible"))
         self._push_ctrl_state()
 
@@ -3480,16 +3521,14 @@ def _find_chat_hwnds():
     return found
 
 
-def _apply_chat_window_style(hwnds, capture_hidden=True):
-    """(Windows) Set WDA_EXCLUDEFROMCAPTURE + WS_EX_TOOLWINDOW on *hwnds*."""
+def _apply_chat_window_style(hwnds):
+    """(Windows) Set WS_EX_TOOLWINDOW (no taskbar / Alt+Tab) on *hwnds*."""
     import ctypes
     user32 = ctypes.windll.user32
     GWL_EXSTYLE      = -20
     WS_EX_TOOLWINDOW = 0x00000080
     WS_EX_APPWINDOW  = 0x00040000
-    affinity = 0x00000011 if capture_hidden else 0  # WDA_EXCLUDEFROMCAPTURE / WDA_NONE
     for hwnd in hwnds:
-        user32.SetWindowDisplayAffinity(hwnd, affinity)
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
@@ -3552,17 +3591,19 @@ def open_app_window(url, chat_ui=None):
 
 def _apply_chat_hide(chat_ui):
     """Wait for the Chromium window to appear, apply styles, start hotkeys."""
+    global _chat_exclude_hwnds
     import time
     for _ in range(60):
         time.sleep(0.5)
         try:
             hwnds = _find_chat_hwnds()
             if hwnds:
-                _apply_chat_window_style(hwnds, capture_hidden=True)
+                _apply_chat_window_style(hwnds)
+                _chat_exclude_hwnds = list(hwnds)
                 if chat_ui is not None:
                     chat_ui.chat_hwnds = hwnds
                     chat_ui._push_ctrl_state()
-                log("chat window: excluded from capture, hidden from taskbar (%d hwnd)" % len(hwnds))
+                log("chat window: erased from capture, hidden from taskbar (%d hwnd)" % len(hwnds))
                 if chat_ui is not None:
                     _start_chat_hotkeys(chat_ui)
                 return
