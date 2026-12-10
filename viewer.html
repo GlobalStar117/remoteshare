@@ -143,6 +143,35 @@
   .setrow small { display: block; color: var(--muted); }
   .selrow { align-items: center; justify-content: space-between; cursor: default; }
   .selrow select { background: var(--key); color: var(--txt); border: 1px solid var(--line); border-radius: 7px; height: 28px; padding: 0 6px; max-width: 190px; }
+  /* chat: an open comms channel; a docked panel in the viewer, NOT part of the shared video */
+  #btnChat { position: relative; }
+  .unread { position: absolute; top: 1px; right: 1px; min-width: 15px; height: 15px; padding: 0 4px; box-sizing: border-box;
+            background: var(--red); color: #fff; border-radius: 8px; font-size: 10px; line-height: 15px; text-align: center; font-weight: 700; }
+  .unread.hide { display: none; }
+  #chatpanel { position: absolute; top: 52px; right: 8px; z-index: 41; width: min(340px, calc(100vw - 16px)); height: min(60vh, 520px);
+    display: flex; flex-direction: column; background: var(--panel2); border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: 0 16px 40px rgba(0,0,0,.5); overflow: hidden; }
+  #chatpanel.hide { display: none; }
+  #chathead { display: flex; align-items: baseline; gap: 8px; padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
+  #chathead b { font-size: 13px; }
+  #chatsub { flex: 1; font-size: 10px; }
+  .chatx { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 2px; }
+  .chatx:hover { color: var(--txt); }
+  #chatlog { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  #chatempty { padding: 16px 12px; text-align: center; }
+  #chatempty.hide { display: none; }
+  .cmsg { display: flex; flex-direction: column; gap: 1px; max-width: 100%; }
+  .cmsg.me { align-items: flex-end; }
+  .cmeta { font-size: 10px; color: var(--muted); }
+  .cbody { background: var(--key); border: 1px solid var(--line); border-radius: 9px; padding: 6px 9px; color: var(--txt);
+           font-size: 13px; white-space: pre-wrap; word-break: break-word; max-width: 100%; }
+  .cmsg.me .cbody { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #chatfoot { border-top: 1px solid var(--line); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  #chatname { background: var(--bg); color: var(--txt); border: 1px solid var(--line); border-radius: 7px; height: 26px; padding: 0 8px; font: inherit; font-size: 12px; }
+  #chatform { display: flex; gap: 6px; }
+  #chatinput { flex: 1; background: var(--bg); color: var(--txt); border: 1px solid var(--line); border-radius: 8px; height: 34px; padding: 0 10px; font: inherit; }
+  #chatname:focus, #chatinput:focus { outline: none; border-color: var(--accent); }
+  #chatform .send { margin-left: 0; height: 34px; }
   #banner { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); width: min(620px, calc(100% - 20px));
             background: rgba(214,165,33,.14); border: 1px solid rgba(214,165,33,.55); color: #f3dfa6; border-radius: 10px;
             padding: 9px 12px; z-index: 8; pointer-events: none; text-align: center; backdrop-filter: blur(6px); }
@@ -232,6 +261,10 @@
       </button>
       <button class="btn nofocus" id="btnStats" title="Connection stats">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+      </button>
+      <button class="btn nofocus" id="btnChat" title="Chat with everyone watching">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.5 7.2L4 20l.9-5A8 8 0 1 1 21 12z"/></svg>
+        <span id="chatUnread" class="unread hide"></span>
       </button>
       <button class="btn nofocus" id="btnFull" title="Fullscreen">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5"/></svg>
@@ -349,6 +382,22 @@
     <button class="linkbtn" id="btnForget">Forget saved password for this host</button>
     <button class="linkbtn" id="btnSwitch">Switch host…</button>
     <button class="linkbtn" id="btnRelay">Change relay…</button>
+  </div>
+
+  <div id="chatpanel" class="hide">
+    <div id="chathead">
+      <b>Chat</b><span class="hint" id="chatsub">Everyone watching sees this. Not in the shared screen.</span>
+      <button class="chatx nofocus" id="chatClose" title="Close">✕</button>
+    </div>
+    <div id="chatlog"></div>
+    <div id="chatempty" class="hint">No messages yet. Say hello 👋</div>
+    <div id="chatfoot">
+      <input id="chatname" maxlength="40" placeholder="Your name" spellcheck="false">
+      <form id="chatform">
+        <input id="chatinput" maxlength="2000" placeholder="Message…" autocomplete="off" spellcheck="false">
+        <button class="send nofocus" id="chatsend" type="submit">Send</button>
+      </form>
+    </div>
   </div>
 
   <div id="osk"></div>
@@ -839,6 +888,8 @@ function onHostMessage(raw) {
     onHostAck(m);
   } else if (m.t === 'clip') {
     onHostClip(String(m.s || ''));
+  } else if (m.t === 'chat') {
+    onChat(m);
   }
 }
 $('monSel').addEventListener('change', (e) => { sendCtl({ t: 'monitor', i: Number(e.target.value) }); video.focus(); });
@@ -1640,13 +1691,76 @@ $('sendText').addEventListener('click', () => {
   box.value = ''; closeAll(); video.focus();
 });
 
+/* ---------------- chat (open comms channel; not part of the shared video) ---------------- */
+const myCid = Math.random().toString(36).slice(2, 10);   // marks our own echoed lines
+let chatUnread = 0;
+function chatOpen() { return !$('chatpanel').classList.contains('hide'); }
+function defaultName() {
+  let n = store.get('name');
+  if (!n) { n = 'Viewer ' + Math.random().toString(16).slice(2, 6); store.set('name', n); }
+  return n;
+}
+function chatTime(ts) {
+  const d = ts ? new Date(ts) : new Date();
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+function setUnread(n) {
+  chatUnread = n;
+  const b = $('chatUnread');
+  if (n > 0) { b.textContent = n > 99 ? '99+' : String(n); b.classList.remove('hide'); }
+  else b.classList.add('hide');
+}
+function onChat(m) {
+  const log = $('chatlog');
+  const mine = !!m.cid && m.cid === myCid;   // our own line, echoed back by the host
+  const row = document.createElement('div');
+  row.className = 'cmsg' + (mine ? ' me' : '');
+  const meta = document.createElement('div');
+  meta.className = 'cmeta';
+  meta.textContent = (m.name || 'Viewer') + ' · ' + chatTime(m.ts);
+  const body = document.createElement('div');
+  body.className = 'cbody';
+  body.textContent = String(m.s || '');          // textContent: no HTML injection
+  row.appendChild(meta); row.appendChild(body);
+  log.appendChild(row);
+  $('chatempty').classList.add('hide');
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  if (atBottom || mine) log.scrollTop = log.scrollHeight;
+  if (!chatOpen()) setUnread(chatUnread + 1);
+}
+function openChat() {
+  if (typeof closeAll === 'function') closeAll();
+  $('chatpanel').classList.remove('hide');
+  $('btnChat').classList.add('on');
+  setUnread(0);
+  $('chatlog').scrollTop = $('chatlog').scrollHeight;
+  $('chatinput').focus();
+}
+function closeChat() { $('chatpanel').classList.add('hide'); $('btnChat').classList.remove('on'); }
+function toggleChat() { chatOpen() ? closeChat() : openChat(); }
+$('btnChat').addEventListener('click', toggleChat);
+$('chatClose').addEventListener('click', () => { closeChat(); video.focus(); });
+$('chatname').value = defaultName();
+$('chatname').addEventListener('change', () => {
+  const v = $('chatname').value.trim().slice(0, 40);
+  if (v) { store.set('name', v); $('chatname').value = v; }
+});
+$('chatform').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const inp = $('chatinput'), text = inp.value.trim();
+  if (!text) return;
+  if (!(dc && dc.readyState === 'open' && phase === 'connected')) { toast('Connect first to chat.'); return; }
+  sendCtl({ t: 'chat', s: text, name: ($('chatname').value.trim().slice(0, 40) || defaultName()), cid: myCid });
+  inp.value = '';
+});
+
 /* ---------------- toolbar ---------------- */
 const pops = { popHot: 'btnHot', popType: 'btnType', popSet: 'btnSet', popAudio: 'btnAudio', popRec: 'btnRec' };
 function anyPopOpen() { return Object.keys(pops).some(p => $(p).classList.contains('show')); }
 function closeAll() { Object.entries(pops).forEach(([p, b]) => { $(p).classList.remove('show'); $(b).classList.remove('on'); }); }
 function togglePop(pop) {
   const open = $(pop).classList.contains('show'); closeAll();
-  if (!open) { $(pop).classList.add('show'); $(pops[pop]).classList.add('on'); }
+  if (!open) { closeChat(); $(pop).classList.add('show'); $(pops[pop]).classList.add('on'); }
   return !open;
 }
 $('btnHot').addEventListener('click', () => togglePop('popHot'));

@@ -2335,6 +2335,14 @@ class Session:
             if t == "clipsync":                   # viewer turned clipboard sharing on/off
                 self.clip_on = bool(m.get("on", True))
                 return
+            if t == "chat":                       # open comms channel between viewers
+                text = " ".join(str(m.get("s", "")).split("\n"))
+                text = "".join(c for c in text if c.isprintable()).strip()[:2000]
+                name = "".join(c for c in str(m.get("name", "")) if c.isprintable()).strip()[:40]
+                cid = "".join(c for c in str(m.get("cid", "")) if c.isalnum())[:16]
+                if text:
+                    self.host.broadcast_chat(name or ("Viewer " + self.vid[:4]), text, self.vid, cid)
+                return
             inp = self.input
             if inp is None or self.video is None:
                 return
@@ -2456,6 +2464,18 @@ class Host:
         self.clipboard = Clipboard() if args.clipboard and not args.view_only else None
         self._clip_busy = False
         self.awake = KeepAwake()
+
+    def broadcast_chat(self, name, text, from_vid, cid=""):
+        """Relay a viewer's chat line to every connected viewer (the host is the
+        hub). The chat is an open side-channel in the viewer UI, carried on the
+        control data channel -- it is not part of the shared video. `cid` is the
+        sender's per-page id, echoed so its own viewer can mark the line 'mine'."""
+        msg = {"t": "chat", "name": name, "s": text,
+               "id": from_vid[:6], "cid": cid, "ts": int(time.time() * 1000)}
+        for s in list(self.sessions.values()):
+            if s.connected and not s.closed:
+                s.send(msg)
+        log("chat %s: %s" % (name, text))
 
     def on_viewer_arrived(self, session):
         self.awake.set(True)
