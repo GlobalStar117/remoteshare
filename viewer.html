@@ -166,6 +166,13 @@
   .xfer.err .xbar > i { background: var(--red); }
   .xfer .xsub { color: var(--muted); font-size: 10px; margin-top: 3px; }
   .filehdr { display: flex; align-items: baseline; justify-content: space-between; margin: 12px 4px 6px; font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+  .frowbtns { display: inline-flex; gap: 12px; }
+  #fileNav { display: flex; align-items: center; gap: 8px; margin: 2px 2px 7px; }
+  #fileNav.hide { display: none; }
+  .fpath { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .frow.fdir { cursor: pointer; }
+  .frow.fdir:hover { border-color: var(--accent); }
+  .frow .fico { width: 15px; text-align: center; flex: none; }
   #fileList { display: flex; flex-direction: column; gap: 4px; max-height: 40vh; overflow-y: auto; }
   .frow { display: flex; align-items: center; gap: 8px; background: var(--key); border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; font-size: 12px; }
   .frow .fn { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -179,6 +186,56 @@
               border: 2px dashed var(--accent); border-radius: 16px; padding: 28px 40px; background: var(--panel2); }
   #dropmask .dropcard svg { width: 42px; height: 42px; color: var(--accent); }
   #dropmask .dropcard b { font-size: 15px; }
+  /* ---- session chat ---- */
+  #btnChat { position: relative; }
+  .unread { position: absolute; top: 0; right: 0; min-width: 16px; height: 16px; padding: 0 4px; box-sizing: border-box;
+            background: var(--red); color: #fff; border-radius: 9px; font-size: 10px; line-height: 16px; text-align: center;
+            font-weight: 700; box-shadow: 0 0 0 2px var(--panel, #15181f); }
+  .unread.hide { display: none; }
+  #chatpanel { position: absolute; top: 52px; right: 8px; z-index: 41; width: min(370px, calc(100vw - 16px)); height: min(68vh, 580px);
+    display: flex; flex-direction: column; background: var(--panel2); border: 1px solid var(--line); border-radius: 16px;
+    box-shadow: 0 24px 60px rgba(0,0,0,.6); overflow: hidden; }
+  #chatpanel.hide { display: none; }
+  #chathead { display: flex; align-items: center; gap: 10px; padding: 13px 14px; border-bottom: 1px solid var(--line); }
+  #chathead .chatico { width: 18px; height: 18px; color: var(--accent); flex: none; }
+  .chathtext { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .chathtext b { font-size: 13px; }
+  #chatsub { font-size: 10.5px; color: var(--muted); }
+  .chatx { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 15px; padding: 3px 5px; border-radius: 7px; line-height: 1; }
+  .chatx:hover { color: var(--txt); background: var(--key); }
+  #chatlog { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 11px; }
+  #chatlog::-webkit-scrollbar { width: 8px; }
+  #chatlog::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
+  #chatempty { margin: auto; text-align: center; color: var(--muted); padding: 18px; }
+  #chatempty .ceicon { font-size: 30px; margin-bottom: 8px; opacity: .9; }
+  #chatempty small { display: block; margin-top: 4px; font-size: 11px; opacity: .85; }
+  #chatempty.hide { display: none; }
+  .cmsg { display: flex; gap: 8px; max-width: 90%; align-items: flex-end; }
+  .cmsg.me { align-self: flex-end; flex-direction: row-reverse; }
+  .cav { width: 27px; height: 27px; border-radius: 50%; flex: none; display: flex; align-items: center; justify-content: center;
+         font-size: 11px; font-weight: 700; color: #fff; user-select: none; }
+  .cmsg.me .cav { display: none; }
+  .cwrap { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .cmsg.me .cwrap { align-items: flex-end; }
+  .cmeta { font-size: 10px; color: var(--muted); padding: 0 3px; display: flex; gap: 6px; align-items: center; }
+  .cmeta .cnm { font-weight: 600; color: var(--txt); opacity: .85; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chosttag { font-size: 8.5px; font-weight: 800; letter-spacing: .06em; color: var(--accent); border: 1px solid var(--accent);
+              border-radius: 5px; padding: 1px 4px; text-transform: uppercase; }
+  .cbody { background: var(--key); border: 1px solid var(--line); border-radius: 13px; border-bottom-left-radius: 4px; padding: 7px 11px;
+           color: var(--txt); font-size: 13px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+  .cmsg.me .cbody { background: var(--accent); border-color: var(--accent); color: #fff; border-radius: 13px; border-bottom-right-radius: 4px; }
+  .cmsg.host .cbody { background: color-mix(in srgb, var(--accent) 14%, var(--key)); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+  #chatfoot { border-top: 1px solid var(--line); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  #chatname { background: var(--bg); color: var(--txt); border: 1px solid var(--line); border-radius: 8px; height: 28px; padding: 0 10px; font: inherit; font-size: 12px; }
+  #chatname:focus { outline: none; border-color: var(--accent); }
+  #chatform { display: flex; gap: 8px; align-items: center; }
+  #chatinput { flex: 1; min-width: 0; background: var(--bg); color: var(--txt); border: 1px solid var(--line); border-radius: 11px; height: 38px; padding: 0 13px; font: inherit; }
+  #chatinput:focus { outline: none; border-color: var(--accent); }
+  .chatsend { flex: none; width: 38px; height: 38px; border: 0; border-radius: 11px; background: var(--accent); color: #fff; cursor: pointer;
+              display: flex; align-items: center; justify-content: center; transition: filter .1s, transform .06s; }
+  .chatsend:hover { filter: brightness(1.1); }
+  .chatsend:active { transform: scale(.94); }
+  .chatsend svg { width: 18px; height: 18px; }
   #banner { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); width: min(620px, calc(100% - 20px));
             background: rgba(214,165,33,.14); border: 1px solid rgba(214,165,33,.55); color: #f3dfa6; border-radius: 10px;
             padding: 9px 12px; z-index: 8; pointer-events: none; text-align: center; backdrop-filter: blur(6px); }
@@ -272,6 +329,10 @@
       </button>
       <button class="btn nofocus" id="btnStats" title="Connection stats">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+      </button>
+      <button class="btn nofocus" id="btnChat" title="Session chat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.5 7.2L4 20l.9-5A8 8 0 1 1 21 12z"/></svg>
+        <span id="chatUnread" class="unread hide"></span>
       </button>
       <button class="btn nofocus" id="btnFull" title="Fullscreen">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5"/></svg>
@@ -406,9 +467,33 @@
     </div>
     <div id="fileXfers"></div>
     <div id="fileDlWrap" class="hide">
-      <div class="filehdr"><span>Download from the host</span><button class="linkish nofocus" id="fileRefresh">Refresh</button></div>
+      <div class="filehdr"><span>Download from the host</span><span class="frowbtns"><button class="linkish nofocus hide" id="fileAllBtn">Download all</button><button class="linkish nofocus" id="fileRefresh">Refresh</button></span></div>
+      <div id="fileNav" class="hide"><button class="linkish nofocus" id="fileUp">⬆ Up</button><span id="filePath" class="fpath"></span></div>
       <div id="fileList"></div>
       <div id="fileListMsg" class="hint"></div>
+    </div>
+  </div>
+
+  <div id="chatpanel" class="hide">
+    <div id="chathead">
+      <svg class="chatico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.5 7.2L4 20l.9-5A8 8 0 1 1 21 12z"/></svg>
+      <div class="chathtext"><b>Session chat</b><span id="chatsub">You, the host and everyone watching</span></div>
+      <button class="chatx nofocus" id="chatClose" title="Close">✕</button>
+    </div>
+    <div id="chatlog"></div>
+    <div id="chatempty">
+      <div class="ceicon">💬</div>
+      <div>No messages yet</div>
+      <small>Say hello — the host and everyone watching will see it.</small>
+    </div>
+    <div id="chatfoot">
+      <input id="chatname" maxlength="40" placeholder="Your name" spellcheck="false">
+      <form id="chatform">
+        <input id="chatinput" maxlength="2000" placeholder="Write a message…" autocomplete="off" spellcheck="false">
+        <button class="chatsend nofocus" id="chatsend" type="submit" title="Send" aria-label="Send">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></svg>
+        </button>
+      </form>
     </div>
   </div>
 
@@ -905,6 +990,8 @@ function onHostMessage(raw) {
     onHostAck(m);
   } else if (m.t === 'clip') {
     onHostClip(String(m.s || ''));
+  } else if (m.t === 'chat') {
+    onChat(m);
   }
 }
 $('monSel').addEventListener('change', (e) => { sendCtl({ t: 'monitor', i: Number(e.target.value) }); video.focus(); });
@@ -1117,6 +1204,8 @@ const filePending = new Map();            // transfer id -> resolver for the hos
 const upQueue = [];                       // files waiting to upload (sent one at a time)
 const dlQueue = [];                       // download requests waiting (one at a time)
 let upRunning = false, dlRunning = false, dl = null;   // dl = the download in progress
+let filesAsked = false, fileListCache = [];            // host's file list, fetched once on connect
+let browseMode = false, curPath = '', curParent = null;   // whole-machine file browser (--files-browse)
 
 function fileReady() { return filech && filech.readyState === 'open' && phase === 'connected'; }
 function rid() { return Math.random().toString(36).slice(2, 10); }
@@ -1136,14 +1225,17 @@ function updateFilesUI() {
   const on = !!(hostInfo && hostInfo.files);
   $('btnFiles').classList.toggle('hide', !(on && phase === 'connected'));
   $('fileDlWrap').classList.toggle('hide', !(hostInfo && hostInfo.filesDownload));
+  if (hostInfo && hostInfo.filesDownload && fileReady() && !filesAsked) { filesAsked = true; requestList(''); }
 }
+function requestList(path) { if (fileReady()) { try { filech.send(JSON.stringify({ t: 'ls', path: path || '' })); } catch (e) {} } }
+function refreshList() { requestList(browseMode ? curPath : ''); }
 function activeCount() { return $('fileXfers').querySelectorAll('.xfer:not(.done):not(.err)').length; }
 function updateBadge() {
   const n = activeCount(), b = $('fileBadge');
   if (n > 0) { b.textContent = n; b.classList.remove('hide'); } else b.classList.add('hide');
 }
 function openFiles() { if (!$('popFiles').classList.contains('show')) togglePop('popFiles'); onFilesOpen(); }
-function onFilesOpen() { if (hostInfo && hostInfo.filesDownload && fileReady()) { try { filech.send(JSON.stringify({ t: 'ls' })); } catch (e) {} } }
+function onFilesOpen() { if (hostInfo && hostInfo.filesDownload) refreshList(); }
 
 function addXfer(arrow, name, total) {
   const el = document.createElement('div'); el.className = 'xfer';
@@ -1196,7 +1288,9 @@ async function sendOneFile(file) {
   let aborted = null;
   h.onCancel = () => { aborted = aborted || 'Canceled'; try { filech.send(JSON.stringify({ t: 'up-cancel', id })); } catch (e) {} };
   const beginP = fileReply(id);
-  try { filech.send(JSON.stringify({ t: 'up', id, name: file.name, size: file.size, mime: file.type || '' })); }
+  const upMsg = { t: 'up', id, name: file.name, size: file.size, mime: file.type || '' };
+  if (browseMode && curPath) upMsg.dir = curPath;        // land in the folder being browsed
+  try { filech.send(JSON.stringify(upMsg)); }
   catch (e) { h.fail('send failed'); return; }
   const begin = await Promise.race([beginP, delay(10000, { ok: false, error: 'the host did not answer' })]);
   filePending.delete(id);
@@ -1225,9 +1319,9 @@ async function sendOneFile(file) {
 }
 
 /* ---- download: host -> viewer ---- */
-function queueDownload(name, size) {
+function queueDownload(name, size, path) {
   if (!fileReady()) { toast('Connect first.'); return; }
-  dlQueue.push({ name, size });
+  dlQueue.push({ name, size, path: path || '' });
   openFiles();
   runDownloads();
 }
@@ -1242,7 +1336,7 @@ function doDownload(req) {
     const now = performance.now();
     dl = { name: req.name, h, chunks: [], got: 0, size: req.size || 0, mime: '', lastT: now, lastB: 0, done: false, resolve };
     h.onCancel = () => { try { filech.send(JSON.stringify({ t: 'dl-cancel' })); } catch (e) {} finishDl({ ok: false, error: 'Canceled' }); };
-    try { filech.send(JSON.stringify({ t: 'dl', name: req.name })); }
+    try { filech.send(JSON.stringify({ t: 'dl', name: req.name, path: req.path || '' })); }
     catch (e) { finishDl({ ok: false, error: 'send failed' }); return; }
     setTimeout(() => { if (dl && !dl.done && dl.got === 0) finishDl({ ok: false, error: 'the host did not answer' }); }, 12000);
   });
@@ -1278,32 +1372,64 @@ function onFile(data) {
   }
 }
 function onFileList(m) {
+  if (m.browse) {                                 // whole-machine browser
+    if (!m.ok) { toast(m.error || "Can't open that folder."); return; }
+    browseMode = true; curPath = m.path || ''; curParent = (m.parent === undefined ? null : m.parent);
+    $('fileDlWrap').classList.remove('hide');
+    $('fileNav').classList.remove('hide');
+    $('fileUp').classList.toggle('hide', curParent === null);
+    $('filePath').textContent = m.path || 'This PC'; $('filePath').title = m.path || 'This PC';
+    const dirs = Array.isArray(m.dirs) ? m.dirs : [], files = Array.isArray(m.files) ? m.files : [];
+    fileListCache = files;
+    $('fileAllBtn').classList.toggle('hide', files.length < 2);
+    $('fileListMsg').textContent = (dirs.length || files.length) ? '' : 'This folder is empty.';
+    const list = $('fileList'); list.textContent = '';
+    for (const dir of dirs) {
+      const row = document.createElement('div'); row.className = 'frow fdir';
+      const ico = document.createElement('span'); ico.className = 'fico'; ico.textContent = '📁';
+      const fn = document.createElement('span'); fn.className = 'fn'; fn.textContent = dir.name; fn.title = dir.name;
+      row.append(ico, fn);
+      row.addEventListener('click', () => requestList(dir.path));
+      list.appendChild(row);
+    }
+    for (const f of files) list.appendChild(fileRow(f, f.path));
+    return;
+  }
+  browseMode = false; $('fileNav').classList.add('hide');
   if (!m.ok) { $('fileDlWrap').classList.add('hide'); return; }
   $('fileDlWrap').classList.remove('hide');
   const list = $('fileList'); list.textContent = '';
   const files = Array.isArray(m.files) ? m.files : [];
+  fileListCache = files;
+  $('fileAllBtn').classList.toggle('hide', files.length < 2);
   $('fileListMsg').textContent = files.length ? '' : 'No files in the host folder yet.';
-  for (const f of files) {
-    const row = document.createElement('div'); row.className = 'frow';
-    const fn = document.createElement('span'); fn.className = 'fn'; fn.textContent = f.name; fn.title = f.name;
-    const sz = document.createElement('span'); sz.className = 'fsz'; sz.textContent = fmtBytes(f.size);
-    const b = document.createElement('button'); b.className = 'nofocus'; b.textContent = 'Download';
-    b.addEventListener('click', () => queueDownload(f.name, f.size));
-    row.append(fn, sz, b); list.appendChild(row);
-  }
+  for (const f of files) list.appendChild(fileRow(f, ''));
+}
+function fileRow(f, path) {
+  const row = document.createElement('div'); row.className = 'frow';
+  const fn = document.createElement('span'); fn.className = 'fn'; fn.textContent = f.name; fn.title = f.name;
+  const sz = document.createElement('span'); sz.className = 'fsz'; sz.textContent = fmtBytes(f.size);
+  const b = document.createElement('button'); b.className = 'nofocus'; b.textContent = 'Download';
+  b.addEventListener('click', () => queueDownload(f.name, f.size, path));
+  row.append(fn, sz, b);
+  return row;
 }
 function resetTransfers() {
   upQueue.length = 0; dlQueue.length = 0;
   filePending.forEach(cb => { try { cb({ ok: false, error: 'disconnected' }); } catch (e) {} });
   filePending.clear();
   if (dl && !dl.done) { dl.done = true; try { dl.h.fail('Disconnected'); } catch (e) {} dl = null; }
+  filesAsked = false; fileListCache = [];
+  browseMode = false; curPath = ''; curParent = null;
   updateBadge();
 }
 
 $('btnFiles').addEventListener('click', () => { if (togglePop('popFiles')) onFilesOpen(); });
 $('filePick').addEventListener('click', () => $('fileInput').click());
 $('fileInput').addEventListener('change', (e) => { if (e.target.files && e.target.files.length) queueUploads(e.target.files); e.target.value = ''; });
-$('fileRefresh').addEventListener('click', onFilesOpen);
+$('fileRefresh').addEventListener('click', refreshList);
+$('fileUp').addEventListener('click', () => { if (curParent !== null) requestList(curParent); });
+$('fileAllBtn').addEventListener('click', () => { fileListCache.forEach(f => queueDownload(f.name, f.size, f.path || '')); });
 (function fileDnD() {
   let depth = 0;
   const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') !== -1;
@@ -1320,6 +1446,71 @@ $('fileRefresh').addEventListener('click', onFilesOpen);
     if (e.dataTransfer.files && e.dataTransfer.files.length) queueUploads(e.dataTransfer.files);
   });
 })();
+
+/* ---------------- session chat (viewer <-> host <-> viewers; not in the video) ---------------- */
+const myCid = Math.random().toString(36).slice(2, 10);   // marks our own lines when echoed back
+let chatUnread = 0;
+function chatOpen() { return !$('chatpanel').classList.contains('hide'); }
+function defaultName() {
+  let n = store.get('name');
+  if (!n) { n = 'Viewer ' + Math.random().toString(16).slice(2, 6); store.set('name', n); }
+  return n;
+}
+function chatTime(ts) { return (ts ? new Date(ts) : new Date()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+function avatarColor(name) { let h = 0; for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0; return 'hsl(' + (h % 360) + ' 55% 45%)'; }
+function setUnread(n) {
+  chatUnread = n;
+  const b = $('chatUnread');
+  if (n > 0) { b.textContent = n > 99 ? '99+' : String(n); b.classList.remove('hide'); } else b.classList.add('hide');
+}
+function onChat(m) {
+  const log = $('chatlog');
+  const mine = !m.host && !!m.cid && m.cid === myCid;
+  const name = mine ? 'You' : (m.host ? 'Host' : (m.name || 'Viewer'));
+  const row = document.createElement('div');
+  row.className = 'cmsg' + (mine ? ' me' : '') + (m.host ? ' host' : '');
+  const av = document.createElement('div');
+  av.className = 'cav';
+  av.textContent = m.host ? 'H' : ((name.trim()[0] || '?').toUpperCase());
+  av.style.background = m.host ? 'var(--accent)' : avatarColor(name);
+  const wrap = document.createElement('div'); wrap.className = 'cwrap';
+  const meta = document.createElement('div'); meta.className = 'cmeta';
+  const nm = document.createElement('span'); nm.className = 'cnm'; nm.textContent = name; meta.appendChild(nm);
+  if (m.host) { const tag = document.createElement('span'); tag.className = 'chosttag'; tag.textContent = 'host'; meta.appendChild(tag); }
+  const tm = document.createElement('span'); tm.textContent = chatTime(m.ts); meta.appendChild(tm);
+  const body = document.createElement('div'); body.className = 'cbody'; body.textContent = String(m.s || '');   // textContent: no HTML injection
+  wrap.append(meta, body); row.append(av, wrap);
+  log.appendChild(row);
+  $('chatempty').classList.add('hide');
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  if (atBottom || mine) log.scrollTop = log.scrollHeight;
+  if (!chatOpen()) setUnread(chatUnread + 1);
+}
+function openChat() {
+  if (typeof closeAll === 'function') closeAll();
+  $('chatpanel').classList.remove('hide');
+  $('btnChat').classList.add('on');
+  setUnread(0);
+  $('chatlog').scrollTop = $('chatlog').scrollHeight;
+  $('chatinput').focus();
+}
+function closeChat() { $('chatpanel').classList.add('hide'); $('btnChat').classList.remove('on'); }
+function toggleChat() { chatOpen() ? closeChat() : openChat(); }
+$('btnChat').addEventListener('click', toggleChat);
+$('chatClose').addEventListener('click', () => { closeChat(); video.focus(); });
+$('chatname').value = defaultName();
+$('chatname').addEventListener('change', () => {
+  const v = $('chatname').value.trim().slice(0, 40);
+  if (v) { store.set('name', v); $('chatname').value = v; }
+});
+$('chatform').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const inp = $('chatinput'), text = inp.value.trim();
+  if (!text) return;
+  if (!(dc && dc.readyState === 'open' && phase === 'connected')) { toast('Connect first to chat.'); return; }
+  sendCtl({ t: 'chat', s: text, name: ($('chatname').value.trim().slice(0, 40) || defaultName()), cid: myCid });
+  inp.value = ''; inp.focus();
+});
 
 /* ---------------- control channel ---------------- */
 function canControl() { return phase === 'connected' && dc && dc.readyState === 'open' && !(hostInfo && hostInfo.viewOnly); }
@@ -1925,7 +2116,7 @@ function anyPopOpen() { return Object.keys(pops).some(p => $(p).classList.contai
 function closeAll() { Object.entries(pops).forEach(([p, b]) => { $(p).classList.remove('show'); $(b).classList.remove('on'); }); }
 function togglePop(pop) {
   const open = $(pop).classList.contains('show'); closeAll();
-  if (!open) { $(pop).classList.add('show'); $(pops[pop]).classList.add('on'); }
+  if (!open) { closeChat(); $(pop).classList.add('show'); $(pops[pop]).classList.add('on'); }
   return !open;
 }
 $('btnHot').addEventListener('click', () => togglePop('popHot'));

@@ -13,4 +13,9 @@ echo.
 echo Viewers need this password.
 echo To change it: .venv\Scripts\python.exe host.py --new-password, then run this file again.
 echo.
+echo [host] File transfer is on (upload + download). Shared folder:
+echo        %USERPROFILE%\Downloads\RemoteShare
+echo        Drop files there to let viewers download them. Run this file with --no-download
+echo        (upload only) or --no-files (off) to limit it. Exact status: host.log.
+echo.
 pause

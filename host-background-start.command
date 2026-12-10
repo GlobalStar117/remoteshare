@@ -57,4 +57,10 @@ echo
 ./.venv/bin/python host.py --show-password
 echo "Viewers need this password. (Change it: ./.venv/bin/python host.py --new-password,"
 echo "then run this file again.)"
+echo
+FILESDIR="$HOME/Downloads/RemoteShare"; [ -d "$HOME/Downloads" ] || FILESDIR="$HOME/RemoteShare"
+echo "[host] File transfer is on (upload + download). Shared folder:"
+echo "       $FILESDIR"
+echo "       Drop files there to let viewers download them. Limit it by running this file"
+echo "       with --no-download (upload only) or --no-files (off). Exact status: host.log."
 read -r -p "Press Return to close this window (the host keeps running)." _

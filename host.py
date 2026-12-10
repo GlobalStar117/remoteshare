@@ -2137,13 +2137,16 @@ class Session:
             return
         t = m.get("t")
         if t == "ls":
-            self.send_file_list()
+            if self.host.files_browse:
+                self.send_browse(m.get("path", ""))
+            else:
+                self.send_file_list()
         elif t == "up":
             self._up_begin(m)
         elif t == "up-cancel":
             self._up_abort("canceled")
         elif t == "dl":
-            self.host.spawn(self._send_file(m.get("name", "")))
+            self.host.spawn(self._send_file(m.get("name", ""), m.get("path", "")))
         elif t == "dl-cancel":
             self._dl_cancel = True
 
@@ -2168,6 +2171,50 @@ class Session:
             pass
         self._file_send({"t": "ls", "ok": True, "dir": str(d), "files": files})
 
+    def send_browse(self, path):
+        """Full-machine browse (--files-browse): list the directory at `path`.
+        Empty path = the starting point (drive list on Windows, home elsewhere).
+        Sends folders + files and a `parent` so the viewer can walk up."""
+        import string
+        if IS_WIN and not path:                         # top level = the drives
+            drives = [{"name": "%s:\\" % c, "path": "%s:\\" % c}
+                      for c in string.ascii_uppercase if os.path.exists("%s:\\" % c)]
+            self._file_send({"t": "ls", "ok": True, "browse": True, "path": "",
+                             "parent": None, "dirs": drives, "files": []})
+            return
+        try:
+            d = Path(path).expanduser() if path else Path.home()
+            d = d.resolve()
+        except Exception:  # noqa: BLE001
+            d = Path(path or str(Path.home()))
+        dirs, files = [], []
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        if e.is_dir():
+                            dirs.append({"name": e.name, "path": os.path.join(str(d), e.name)})
+                        elif e.is_file():
+                            st = e.stat()
+                            files.append({"name": e.name, "path": os.path.join(str(d), e.name),
+                                          "size": st.st_size, "mtime": int(st.st_mtime)})
+                    except OSError:
+                        continue
+                    if len(dirs) + len(files) >= 5000:
+                        break
+        except OSError as ex:
+            self._file_send({"t": "ls", "ok": False, "browse": True, "path": str(d),
+                             "error": "can't open (%s)" % (ex.strerror or ex)})
+            return
+        dirs.sort(key=lambda x: x["name"].lower())
+        files.sort(key=lambda x: x["name"].lower())
+        if IS_WIN:
+            parent = "" if d.parent == d else str(d.parent)   # drive root -> drive list
+        else:
+            parent = None if str(d) == "/" else str(d.parent)
+        self._file_send({"t": "ls", "ok": True, "browse": True, "path": str(d),
+                         "parent": parent, "dirs": dirs, "files": files})
+
     def _up_begin(self, m):
         self._up_abort(None)                        # drop any half-finished upload
         iid = str(m.get("id", ""))[:32]
@@ -2183,9 +2230,17 @@ class Session:
             self._file_send({"t": "up-err", "id": iid, "error": "bad or too-large size"})
             return
         name = safe_filename(m.get("name"))
+        dest = d
+        if self.host.files_browse and m.get("dir"):     # upload into the browsed folder
+            try:
+                cand = Path(m.get("dir")).expanduser()
+                if cand.is_dir():
+                    dest = cand
+            except OSError:
+                pass
         try:
-            d.mkdir(parents=True, exist_ok=True)
-            final = unique_path(d, name)
+            dest.mkdir(parents=True, exist_ok=True)
+            final = unique_path(dest, name)
             tmp = final.with_name(final.name + ".part-" + secrets.token_hex(3))
             fh = open(tmp, "wb")
         except OSError as e:
@@ -2249,9 +2304,10 @@ class Session:
         if reason:
             self._file_send({"t": "up-err", "id": up["id"], "error": reason})
 
-    async def _send_file(self, name):
-        """Stream a file from the shared folder down to the viewer, with
-        back-pressure so a slow link never balloons the send buffer."""
+    async def _send_file(self, name, path=""):
+        """Stream a file down to the viewer, with back-pressure so a slow link
+        never balloons the send buffer. In browse mode `path` can be anywhere on
+        the machine; otherwise the file must sit in the shared folder."""
         ch = self.file_ch
         d = self.host.files_dir
         if ch is None or ch.readyState != "open":
@@ -2262,24 +2318,34 @@ class Session:
         if self._dl_busy:
             self._file_send({"t": "dl-err", "error": "another download is in progress"})
             return
-        safe = safe_filename(name, "")
-        path = (d / safe) if safe else None
-        try:
-            ok = bool(path) and path.is_file() and path.resolve().parent == d.resolve()
-        except OSError:
-            ok = False
-        if not ok:
-            self._file_send({"t": "dl-err", "name": safe, "error": "no such file"})
-            return
+        if self.host.files_browse and path:
+            try:
+                fp = Path(path).expanduser()
+                ok = fp.is_file()
+            except OSError:
+                ok = False
+            if not ok:
+                self._file_send({"t": "dl-err", "name": Path(str(path)).name, "error": "no such file"})
+                return
+        else:
+            safe = safe_filename(name, "")
+            fp = (d / safe) if safe else None
+            try:
+                ok = bool(fp) and fp.is_file() and fp.resolve().parent == d.resolve()
+            except OSError:
+                ok = False
+            if not ok:
+                self._file_send({"t": "dl-err", "name": safe, "error": "no such file"})
+                return
         self._dl_busy = True
         self._dl_cancel = False
         iid = secrets.token_hex(4)
         loop = asyncio.get_running_loop()
         try:
-            size = path.stat().st_size
-            self._file_send({"t": "dl-begin", "id": iid, "name": path.name, "size": size,
-                             "mime": mimetypes.guess_type(path.name)[0] or ""})
-            fh = await loop.run_in_executor(None, open, str(path), "rb")
+            size = fp.stat().st_size
+            self._file_send({"t": "dl-begin", "id": iid, "name": fp.name, "size": size,
+                             "mime": mimetypes.guess_type(fp.name)[0] or ""})
+            fh = await loop.run_in_executor(None, open, str(fp), "rb")
             try:
                 while not self._dl_cancel:
                     chunk = await loop.run_in_executor(None, fh.read, FILE_CHUNK)
@@ -2294,7 +2360,7 @@ class Session:
                 await loop.run_in_executor(None, fh.close)
             if ch.readyState == "open" and not self._dl_cancel:
                 self._file_send({"t": "dl-done", "id": iid})
-                log("file sent: %s (%d bytes) to viewer %s" % (path.name, size, self.vid[:6]))
+                log("file sent: %s (%d bytes) to viewer %s" % (fp.name, size, self.vid[:6]))
         except OSError as e:
             self._file_send({"t": "dl-err", "id": iid,
                              "error": "read failed (%s)" % (e.strerror or e)})
@@ -2349,7 +2415,9 @@ class Session:
                    "clipboard": bool(self.host.clipboard and self.host.clipboard.available),
                    "encoder": VIDEO["label"],
                    "files": self.host.files_dir is not None,
-                   "filesDownload": self.host.files_download})
+                   "filesDownload": self.host.files_download,
+                   "filesBrowse": self.host.files_browse,
+                   "chat": True})
 
     def send_status(self, locked):
         """Tell the viewer why the picture may be black or frozen."""
@@ -2397,6 +2465,14 @@ class Session:
                 return
             if t == "clipsync":                   # viewer turned clipboard sharing on/off
                 self.clip_on = bool(m.get("on", True))
+                return
+            if t == "chat":                       # session chat: viewer <-> host <-> viewers
+                text = " ".join(str(m.get("s", "")).split("\n"))
+                text = "".join(c for c in text if c.isprintable()).strip()[:2000]
+                name = "".join(c for c in str(m.get("name", "")) if c.isprintable()).strip()[:40]
+                cid = "".join(c for c in str(m.get("cid", "")) if c.isalnum())[:16]
+                if text:
+                    self.host.broadcast_chat(name or ("Viewer " + self.vid[:4]), text, self.vid, cid)
                 return
             inp = self.input
             if inp is None or self.video is None:
@@ -2558,7 +2634,48 @@ class Host:
         # listing/downloading the folder is opt-in -- only when --files-dir is named.
         self.files_dir = None if args.no_files else (
             Path(args.files_dir).expanduser() if args.files_dir else default_files_dir())
-        self.files_download = bool(self.files_dir and args.files_dir)
+        # --files-browse: let the viewer navigate the WHOLE machine (read any file).
+        # Off by default; the password is then the only gate on the whole disk.
+        self.files_browse = bool(getattr(args, "files_browse", False)) and self.files_dir is not None
+        self.files_download = self.files_browse or (bool(self.files_dir) and not args.no_download)
+        if self.files_dir is not None:                 # ready for drop-ins, even in background
+            try:
+                self.files_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+
+    def broadcast_chat(self, name, text, from_vid, cid="", host=False):
+        """Fan a chat line out to every connected viewer (the host is the hub)
+        and echo it in the host's own terminal. `host` marks a line the operator
+        typed here. It rides the control data channel, never the shared video."""
+        msg = {"t": "chat", "name": name, "s": text, "id": from_vid[:6],
+               "cid": cid, "host": bool(host), "ts": int(time.time() * 1000)}
+        for s in list(self.sessions.values()):
+            if s.connected and not s.closed:
+                s.send(msg)
+        log("chat %s: %s" % ("HOST" if host else name, text))
+
+    def start_console_chat(self, loop):
+        """When the host runs in a real terminal, let the operator join the chat:
+        every line typed here goes to everyone watching, tagged as the host.
+        Skipped with no TTY (e.g. the background service) -- incoming messages
+        still show in the log there."""
+        try:
+            if not (sys.stdin and sys.stdin.isatty()):
+                return
+        except (ValueError, OSError):
+            return
+
+        def reader():
+            try:
+                for line in sys.stdin:
+                    line = "".join(c for c in line if c.isprintable()).strip()[:2000]
+                    if line:
+                        loop.call_soon_threadsafe(self.broadcast_chat, "Host", line, "host", "", True)
+            except (ValueError, OSError):
+                pass
+        threading.Thread(target=reader, name="console-chat", daemon=True).start()
+        log("chat: type here + Enter to message everyone watching")
 
     def on_viewer_arrived(self, session):
         self.awake.set(True)
@@ -2934,10 +3051,15 @@ def parse():
                         "leaves viewers stuck on 'Connecting' with ICE already connected")
     p.add_argument("--log", default=None, help="append output to this file")
     p.add_argument("--files-dir", default=None,
-                   help="folder shared for file transfer. Viewers can upload files into "
-                        "it and -- because you named it -- download files from it. Without "
-                        "this flag, uploads still work (to <Downloads>/RemoteShare) but "
-                        "nothing on the host can be downloaded.")
+                   help="folder shared for file transfer -- viewers upload into it and "
+                        "download from it. Default: <Downloads>/RemoteShare")
+    p.add_argument("--no-download", action="store_true",
+                   help="viewers may upload files to the host but not download from it")
+    p.add_argument("--files-browse", action="store_true",
+                   help="EXPOSES THE WHOLE MACHINE: let viewers browse every folder and "
+                        "download any file (and upload into any folder). Anyone with the "
+                        "password then has read access to the whole disk -- never use it "
+                        "in a session shared with people you don't fully trust.")
     p.add_argument("--no-files", action="store_true",
                    help="turn file transfer off entirely (no upload, no download)")
     if IS_WIN:
@@ -3021,6 +3143,7 @@ async def main_async(args, name, key, host_id):
     stop_evt = asyncio.Event()
     if not IS_WIN:       # launchctl unload / kill: shut down cleanly, keys released
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop_evt.set)
+    host.start_console_chat(asyncio.get_running_loop())
     runner = asyncio.ensure_future(host.run())
     stopper = asyncio.ensure_future(watch_stop(stop_evt))
     services = asyncio.ensure_future(host.services())
@@ -3138,10 +3261,15 @@ def main():
     print("   control  : %s" % ("VIEW ONLY" if args.view_only else "mouse + keyboard"))
     if args.no_files:
         files_banner = "off"
+    elif args.files_browse:
+        files_banner = "WHOLE MACHINE browsable + download + upload  (--files-browse)"
     else:
         _fd = Path(args.files_dir).expanduser() if args.files_dir else default_files_dir()
-        files_banner = "%s  (%s)" % (_fd, "upload + download" if args.files_dir else "upload only")
+        files_banner = "%s  (%s)" % (_fd, "upload only" if args.no_download else "upload + download")
     print("   files    : %s" % files_banner)
+    if args.files_browse and not args.no_files:
+        print("   WARNING  : --files-browse lets anyone with the password read ANY file on")
+        print("              this machine. Don't use it in a session you share with others.")
     print("=" * 60, flush=True)
 
     try:

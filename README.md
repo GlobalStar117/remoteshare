@@ -275,25 +275,34 @@ in Settings → Network route → *Always TCP*.
 | `--capture` | auto | Windows: `auto` = DXGI with GDI fallback, or `gdi` |
 | `--turn-tcp` | off | reach the TURN server over TCP (if this host's network blocks UDP) |
 | `--log FILE` | — | append output to a file |
-| `--files-dir DIR` | `<Downloads>/RemoteShare` (upload only) | folder shared for file transfer; naming it also lets viewers download from it |
+| `--files-dir DIR` | `<Downloads>/RemoteShare` | folder shared for file transfer (upload **and** download) |
+| `--no-download` | off | viewers may upload to the host but not download from it |
+| `--files-browse` | off | **exposes the whole machine** — viewers browse every folder and download any file (password-gated) |
 | `--no-files` | off | turn file transfer off entirely |
 
 ## File transfer
-Drag files onto the viewer (or use the **⇅ file** button → *choose files*) to
-send them to the host over a dedicated, back-pressured binary data channel —
-peer-to-peer and end-to-end encrypted like the rest of the session, not through
-the relay's application layer, so it runs at the link's full speed.
+Both directions are **on by default** (foreground or background) over a
+dedicated, back-pressured binary data channel — peer-to-peer and end-to-end
+encrypted like the rest of the session, not through the relay's application
+layer, so it runs at the link's full speed. By default everything is confined to
+one folder, `<Downloads>/RemoteShare` (change it with `--files-dir`), which the
+host creates on start so you have somewhere to drop files to share.
 
-- **Upload (viewer → host)** is on by default. Files land in
-  `<Downloads>/RemoteShare` (change it with `--files-dir`). Names are
-  sanitised to that one folder — no path escapes — and a clash is renamed
-  (`report (1).pdf`), never overwritten.
-- **Download (host → viewer)** is **opt-in**: pass `--files-dir DIR` and viewers
-  get a list of the files in that one folder to pull down. Without the flag,
-  nothing on the host can be downloaded.
-- `--no-files` disables both. Transfers show per-file progress and speed and can
-  be cancelled mid-flight; input, video and clipboard are never held up (own
-  channel). Large uploads stream straight to disk on the host.
+- **Upload (viewer → host):** drag files onto the viewer, or use the **⇅ Files**
+  button → *choose files*. Names are sanitised to that one folder — no path
+  escapes — and a clash is renamed (`report (1).pdf`), never overwritten.
+- **Download (host → viewer):** the **⇅ Files** panel lists what's in the shared
+  folder; *Download* a file, or *Download all*. The list loads on connect.
+- **Browse the whole machine** (`--files-browse`): the panel becomes a file
+  browser — navigate every folder (drives on Windows), download any file, and
+  upload into the folder you're in, like AnyDesk/TeamViewer. **This exposes the
+  entire disk to anyone with the password**, so it's **off by default** and
+  prints a warning when on. Never use it in a session you share with others.
+- **Limit it:** `--no-download` lets viewers send files up but not pull any down
+  (handy when sharing with customers); `--no-files` turns it off entirely.
+- Transfers show per-file progress and speed and can be cancelled mid-flight;
+  input, video and clipboard are never held up (own channel). Large uploads
+  stream straight to disk on the host.
 
 ## Video pipeline (speed)
 - **Capture (Windows):** DXGI Desktop Duplication, the same method Chrome
