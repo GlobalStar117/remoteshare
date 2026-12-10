@@ -3416,7 +3416,7 @@ def open_app_window(url):
         return False
     try:
         subprocess.Popen([sys.executable, str(script), url])
-        log("chat window: Qt (capture-excluded, Ctrl+Alt+S show/hide, Ctrl+Alt+F capture)")
+        log("chat window: Qt (capture-excluded, Ctrl+Shift+Alt+S show/hide, Ctrl+Shift+Alt+F capture)")
         return True
     except Exception as e:  # noqa: BLE001
         log("chat window failed: %s" % e)
