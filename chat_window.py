@@ -7,8 +7,8 @@ button; use the global hotkeys to reach it.
 Usage:  python chat_window.py <url>
 
 Hotkeys (global):
-    Ctrl+Shift+S   show / hide the window
-    Ctrl+Shift+F   toggle capture exclusion on / off
+    Ctrl+Alt+S   show / hide the window
+    Ctrl+Alt+F   toggle capture exclusion on / off
 """
 import ctypes
 import sys
@@ -21,8 +21,8 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 WDA_NONE = 0x0
 WDA_EXCLUDEFROMCAPTURE = 0x11
 
+MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
-MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
 ID_SHOW_HIDE = 1
@@ -167,7 +167,7 @@ def main():
     })
     app.installNativeEventFilter(hk)
 
-    mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
+    mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
     ok1 = user32.RegisterHotKey(None, ID_SHOW_HIDE, mods, ord("S"))
     ok2 = user32.RegisterHotKey(None, ID_CAPTURE, mods, ord("F"))
     if ok1 or ok2:
@@ -176,9 +176,9 @@ def main():
             user32.UnregisterHotKey(None, ID_CAPTURE),
         ))
     if not ok1:
-        print("[chat] hotkey Ctrl+Shift+S registration failed")
+        print("[chat] hotkey Ctrl+Alt+S registration failed")
     if not ok2:
-        print("[chat] hotkey Ctrl+Shift+F registration failed")
+        print("[chat] hotkey Ctrl+Alt+F registration failed")
 
     view.load(QUrl(url))
     return app.exec()
