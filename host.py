@@ -3243,6 +3243,7 @@ def run_private_window(args):
             threading.Thread(target=_write_mask_hwnds, args=(token,),
                              name="private-mask-report", daemon=True).start()
     elif IS_WIN:
+        WDA_NONE = 0x00
         affinity = 0x11 if hide_mode == "exclude" else 0x01   # EXCLUDE vs MONITOR
 
         def tagger():
@@ -3252,18 +3253,39 @@ def run_private_window(args):
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
             u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            u32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u32.GetWindowDisplayAffinity.restype = wintypes.BOOL
             pid = k32.GetCurrentProcessId()
             proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
             logged = {"done": False}
+            reset_done = set()        # hwnds we've run the NONE->affinity reset on
+
+            def affinity_of(hwnd):
+                v = wintypes.DWORD(0xFFFFFFFF)
+                if u32.GetWindowDisplayAffinity(hwnd, ctypes.byref(v)):
+                    return v.value
+                return None
+
             while True:
-                seen = {"any": False, "ok": False}
+                seen = {"any": False, "ok": False, "val": None}
 
                 def cb(hwnd, _lp):
                     wpid = wintypes.DWORD()
                     u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
                     if wpid.value == pid and u32.IsWindowVisible(hwnd):
                         seen["any"] = True
-                        if u32.SetWindowDisplayAffinity(hwnd, affinity):
+                        # EXCLUDEFROMCAPTURE can get stuck "reported excluded but
+                        # captured as a black box" (see reference). Clearing to
+                        # NONE and re-applying, once per window, forces true
+                        # exclusion (desktop shows through). The window shows only
+                        # the non-sensitive home page at this point.
+                        if hwnd not in reset_done:
+                            u32.SetWindowDisplayAffinity(hwnd, WDA_NONE)
+                            reset_done.add(hwnd)
+                        u32.SetWindowDisplayAffinity(hwnd, affinity)
+                        val = affinity_of(hwnd)
+                        seen["val"] = val
+                        if val == affinity:
                             seen["ok"] = True
                     return True
                 try:
@@ -3279,8 +3301,9 @@ def run_private_window(args):
                         state["mode"] = mode
                     if not logged["done"]:
                         logged["done"] = True
-                        log("private browser: capture-hide = %s (%s)"
-                            % (mode, "applied" if seen["ok"] else "FAILED to apply"))
+                        names = {0x00: "NONE", 0x01: "MONITOR", 0x11: "EXCLUDEFROMCAPTURE"}
+                        log("private browser: capture-hide = %s (GetWindowDisplayAffinity "
+                            "reports %s)" % (mode, names.get(seen["val"], seen["val"])))
                 time.sleep(0.2)
         threading.Thread(target=tagger, name="private-affinity", daemon=True).start()
     elif IS_MAC:
