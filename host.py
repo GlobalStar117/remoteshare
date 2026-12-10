@@ -913,41 +913,56 @@ class DxgiScreen:
 # never touches the window, so it can't break the window's rendering (those
 # flags leave a blank/black window on some machines, notably Windows-on-ARM).
 _MASK_LOCK = threading.Lock()
-_MASK_PROCS = {}            # pid -> Popen of a private child whose window to hide
+_MASK_PROCS = {}            # token -> Popen of a private child whose window to hide
 
 
-def mask_add_proc(proc):
-    """Start blacking this child process's windows out of the capture."""
-    if proc is None or getattr(proc, "pid", None) is None:
+def _mask_file(token):
+    return CONF_DIR / ("private-mask-%s.json" % token)
+
+
+def mask_add_proc(token, proc):
+    """Start blacking this child's windows out of the capture. The child
+    reports the handles of its own windows under `token` (a small file in
+    CONF_DIR); matching on that, not on the PID, sidesteps any difference
+    between the PID we launched and the PID that ends up owning the window
+    (venv/launcher shims, GUI backends, Windows-on-ARM)."""
+    if proc is None or not token:
         return
     with _MASK_LOCK:
-        _MASK_PROCS[proc.pid] = proc
+        _MASK_PROCS[token] = proc
 
 
-def mask_remove_pid(pid):
+def mask_remove(token):
+    if not token:
+        return
     with _MASK_LOCK:
-        _MASK_PROCS.pop(pid, None)
+        _MASK_PROCS.pop(token, None)
+    try:
+        _mask_file(token).unlink()
+    except OSError:
+        pass
 
 
-def _mask_live_pids():
-    """PIDs still running; drop any whose process exited (so a reused PID is
-    never masked by mistake)."""
+def _mask_live_tokens():
+    """Tokens whose child is still running; drop any whose process exited."""
     with _MASK_LOCK:
-        for pid in [p for p, pr in _MASK_PROCS.items() if pr.poll() is not None]:
-            _MASK_PROCS.pop(pid, None)
-        return frozenset(_MASK_PROCS)
+        for tok in [t for t, pr in _MASK_PROCS.items() if pr.poll() is not None]:
+            _MASK_PROCS.pop(tok, None)
+        return tuple(_MASK_PROCS)
 
 
-def _private_window_rects(pids=None):
-    """Screen rectangles (left, top, right, bottom, physical px) of the visible
-    top-level windows owned by a private child, for masking. Windows only; []
-    elsewhere or when none are open. The host is per-monitor DPI aware (see top
-    of file), so GetWindowRect lines up with the captured pixels. GetWindowRect
-    includes the invisible resize border, so the mask slightly over-covers the
-    window -- which is the safe direction (never leaks an edge)."""
-    if pids is None:
-        pids = _mask_live_pids()
-    if not pids or not IS_WIN:
+def _private_window_rects(tokens=None):
+    """Screen rectangles (left, top, right, bottom, physical px) of the private
+    windows to black out. Each private child writes the handles of its own
+    visible windows to its token file; here we read those and ask Windows where
+    each one is right now -- GetWindowRect every frame tracks the window as it
+    moves. Windows only; [] elsewhere or when none are open. The host is
+    per-monitor DPI aware (see top of file), so GetWindowRect lines up with the
+    captured pixels, and it includes the invisible resize border, so the mask
+    slightly over-covers the window (the safe direction: never leaks an edge)."""
+    if tokens is None:
+        tokens = _mask_live_tokens()
+    if not tokens or not IS_WIN:
         return []
     import ctypes
     from ctypes import wintypes
@@ -958,26 +973,26 @@ def _private_window_rects(pids=None):
     u32.IsWindowVisible.restype = wintypes.BOOL
     u32.IsIconic.argtypes = [wintypes.HWND]
     u32.IsIconic.restype = wintypes.BOOL
-    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
     u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     u32.GetWindowRect.restype = wintypes.BOOL
-    rects = []
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-    def cb(hwnd, _lp):
-        if u32.IsWindowVisible(hwnd) and not u32.IsIconic(hwnd):   # skip minimized
-            wpid = wintypes.DWORD()
-            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-            if wpid.value in pids:
-                r = wintypes.RECT()
-                if u32.GetWindowRect(hwnd, ctypes.byref(r)) and r.right > r.left and r.bottom > r.top:
-                    rects.append((r.left, r.top, r.right, r.bottom))
-        return True
-    try:
-        u32.EnumWindows(proto(cb), 0)
-    except Exception:  # noqa: BLE001
-        return []
+    rects, now = [], time.time()
+    for tok in tokens:
+        try:
+            data = json.loads(_mask_file(tok).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if now - data.get("ts", 0) > 5:      # child stopped refreshing: stale
+            continue
+        for hwnd in data.get("hwnds", []):
+            try:
+                hwnd = int(hwnd)
+            except (TypeError, ValueError):
+                continue
+            if not (u32.IsWindowVisible(hwnd) and not u32.IsIconic(hwnd)):
+                continue
+            r = wintypes.RECT()
+            if u32.GetWindowRect(hwnd, ctypes.byref(r)) and r.right > r.left and r.bottom > r.top:
+                rects.append((r.left, r.top, r.right, r.bottom))
     return rects
 
 
@@ -990,8 +1005,8 @@ def _apply_mask(img, geom):
     the frame's top-left in screen pixels). Returns `img` unchanged when there
     is nothing to hide, otherwise a masked copy (the captured buffer is often
     read-only, and the original must stay intact for change detection)."""
-    pids = _mask_live_pids()
-    rects = _private_window_rects(pids) if pids else []
+    tokens = _mask_live_tokens()
+    rects = _private_window_rects(tokens) if tokens else []
     h, w = img.shape[:2]
     left, top = geom["left"], geom["top"]
     out, applied = None, 0
@@ -1005,18 +1020,18 @@ def _apply_mask(img, geom):
             applied += 1
     # One log line whenever the picture changes -- enough to explain the host
     # log without spamming (this runs on every captured frame).
-    state = (bool(pids), len(rects), applied)
+    state = (bool(tokens), len(rects), applied)
     if state != _MASK_DIAG["state"]:
         _MASK_DIAG["state"] = state
         if applied:
             log("private mask: hiding %d private window(s) from the shared screen" % applied)
-        elif pids and rects:
+        elif tokens and rects:
             log("private mask: a private window is open but on a screen that "
                 "isn't shared (this capture is %dx%d at %d,%d); nothing to hide here"
                 % (w, h, left, top))
-        elif pids:
-            log("private mask: private browser is running but no window of its "
-                "process is visible on screen yet")
+        elif tokens:
+            log("private mask: private browser is running but hasn't reported a "
+                "visible window yet")
     return out if out is not None else img
 
 
@@ -2821,6 +2836,7 @@ def parse():
     p.add_argument("--private-hotkey", default=PRIVATE_HOTKEY_DEFAULT,
                    help="hotkey that shows/hides the private browser (default: %(default)s)")
     p.add_argument("--private-window", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--private-mask-token", default="", help=argparse.SUPPRESS)
     p.add_argument("--private-hide-mode", choices=("mask", "exclude", "monitor", "off"),
                    default=("mask" if IS_WIN else "exclude"),
                    help="how the private browser is hidden from viewers: 'mask' "
@@ -3027,6 +3043,54 @@ def _private_profile_dir():
     return str(d)
 
 
+def _write_mask_hwnds(token):
+    """Run in a private child (mask mode): keep writing the handles of this
+    process's own visible, non-minimized top-level windows to its token file so
+    the host can black them out of the shared screen. Refreshes a few times a
+    second so a login pop-up is covered the moment it appears. The host (and the
+    staleness guard on the file) handle cleanup; this daemon thread dies with
+    the process."""
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    mypid = k32.GetCurrentProcessId()
+    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    path = _mask_file(token)
+    try:
+        CONF_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    while True:
+        found = []
+
+        def cb(hwnd, _lp):
+            if u32.IsWindowVisible(hwnd) and not u32.IsIconic(hwnd):
+                wpid = wintypes.DWORD()
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+                if wpid.value == mypid:
+                    found.append(int(hwnd))
+            return True
+        try:
+            u32.EnumWindows(proto(cb), 0)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"ts": time.time(), "hwnds": found}),
+                           encoding="utf-8")
+            os.replace(str(tmp), str(path))
+        except OSError:
+            pass
+        time.sleep(0.3)
+
+
 def _hotkey_label(hk):
     names = {"ctrl": "Ctrl", "alt": "Alt", "cmd": "Cmd", "shift": "Shift", "super": "Win"}
     out = []
@@ -3168,11 +3232,16 @@ def run_private_window(args):
         # The window renders normally (no display-affinity flag, which is what
         # breaks WebView2 on some machines). The host process blacks out this
         # window's rectangle in the shared screen instead -- so viewers see a
-        # black box while the host user sees the real window. Nothing to do in
-        # the child beyond telling the toolbar it's hidden.
+        # black box while the host user sees the real window. We just publish
+        # our own window handles for the host to find (keyed by the token it
+        # gave us, so it works regardless of any PID difference).
         state["mode"] = "mask"
         log("private browser: hidden by host-side masking (the shared screen "
             "blacks out this window; you see it normally)")
+        token = getattr(args, "private_mask_token", "") or ""
+        if token:
+            threading.Thread(target=_write_mask_hwnds, args=(token,),
+                             name="private-mask-report", daemon=True).start()
     elif IS_WIN:
         affinity = 0x11 if hide_mode == "exclude" else 0x01   # EXCLUDE vs MONITOR
 
@@ -3267,6 +3336,7 @@ class PrivateBrowser:
         self.proc = None
         self.listener = None
         self._win_tid = None
+        self._mask_token = None
         self.lock = threading.Lock()
 
     def _alive(self):
@@ -3275,12 +3345,12 @@ class PrivateBrowser:
     def toggle(self):
         with self.lock:
             if self._alive():
-                pid = self.proc.pid
                 try:
                     self.proc.terminate()
                 except Exception:  # noqa: BLE001
                     pass
-                mask_remove_pid(pid)
+                mask_remove(self._mask_token)
+                self._mask_token = None
                 self.proc = None
                 log("private browser: closed")
                 return
@@ -3293,8 +3363,12 @@ class PrivateBrowser:
                 pyw = Path(sys.executable).with_name("pythonw.exe")
                 if pyw.exists():
                     exe = str(pyw)
+            token = ("%d-%d" % (os.getpid(), int(time.time() * 1000))
+                     if self.hide_mode == "mask" and IS_WIN else "")
             argv = [exe, str(HERE / "host.py"), "--private-window",
                     "--private-hide-mode", self.hide_mode]
+            if token:
+                argv += ["--private-mask-token", token]
             kw = {}
             if IS_WIN:
                 kw["creationflags"] = 0x08000000           # CREATE_NO_WINDOW
@@ -3310,8 +3384,9 @@ class PrivateBrowser:
                 self.proc = subprocess.Popen(
                     argv, stdout=(logf or subprocess.DEVNULL),
                     stderr=subprocess.STDOUT, **kw)
-                if self.hide_mode == "mask" and IS_WIN:
-                    mask_add_proc(self.proc)   # host blacks out its window
+                if token:
+                    self._mask_token = token
+                    mask_add_proc(token, self.proc)   # host blacks out its window
                 log("private browser: opening… if no window appears, see %s"
                     % errlog)
             except Exception as e:  # noqa: BLE001
@@ -3409,12 +3484,12 @@ class PrivateBrowser:
                 pass
         with self.lock:
             if self._alive():
-                pid = self.proc.pid
                 try:
                     self.proc.terminate()
                 except Exception:  # noqa: BLE001
                     pass
-                mask_remove_pid(pid)
+            mask_remove(self._mask_token)
+            self._mask_token = None
             self.proc = None
 
 
