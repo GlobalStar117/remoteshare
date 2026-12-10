@@ -3423,9 +3423,20 @@ def open_app_window(url):
         return False
 
 
+def _quiet_exception_handler(loop, context):
+    exc = context.get("exception")
+    if isinstance(exc, AttributeError) and "sendto" in str(exc):
+        return
+    cb = str(context.get("callback", ""))
+    if "Transaction.__retry" in cb:
+        return
+    loop.default_exception_handler(context)
+
+
 async def main_async(args, name, key, host_id):
     host = Host(args, name, key, host_id)
     stop_evt = asyncio.Event()
+    asyncio.get_running_loop().set_exception_handler(_quiet_exception_handler)
     if not IS_WIN:       # launchctl unload / kill: shut down cleanly, keys released
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop_evt.set)
     host.start_console_chat(asyncio.get_running_loop())
