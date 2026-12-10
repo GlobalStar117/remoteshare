@@ -3456,19 +3456,24 @@ def _find_app_browser():
     return cands[0] if cands else None
 
 
-def _find_chat_hwnds(pid):
-    """(Windows) Return top-level visible HWNDs belonging to *pid*."""
+CHAT_WINDOW_TITLE = "RemoteShare - Chat"
+
+
+def _find_chat_hwnds():
+    """(Windows) Find chat window HWNDs by title, regardless of which
+    Chromium process actually owns them."""
     import ctypes
     from ctypes import wintypes
     user32 = ctypes.windll.user32
     found = []
+    buf = ctypes.create_unicode_buffer(256)
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _cb(hwnd, _lp):
-        rpid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(rpid))
-        if rpid.value == pid and user32.IsWindowVisible(hwnd):
-            found.append(hwnd)
+        if user32.IsWindowVisible(hwnd):
+            user32.GetWindowTextW(hwnd, buf, 256)
+            if buf.value == CHAT_WINDOW_TITLE:
+                found.append(hwnd)
         return True
 
     user32.EnumWindows(_cb, 0)
@@ -3533,36 +3538,37 @@ def open_app_window(url, chat_ui=None):
     except OSError:
         pass
     try:
-        proc = subprocess.Popen([exe, "--app=" + url, "--window-size=440,680",
+        subprocess.Popen([exe, "--app=" + url, "--window-size=440,680",
                           "--user-data-dir=" + str(prof), "--no-first-run",
                           "--no-default-browser-check"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if IS_WIN:
-            threading.Thread(target=_apply_chat_hide, args=(proc.pid, chat_ui),
+            threading.Thread(target=_apply_chat_hide, args=(chat_ui,),
                              name="chat-hide", daemon=True).start()
         return True
     except Exception:  # noqa: BLE001
         return False
 
 
-def _apply_chat_hide(pid, chat_ui):
+def _apply_chat_hide(chat_ui):
     """Wait for the Chromium window to appear, apply styles, start hotkeys."""
     import time
-    for _ in range(40):
-        time.sleep(0.25)
+    for _ in range(60):
+        time.sleep(0.5)
         try:
-            hwnds = _find_chat_hwnds(pid)
+            hwnds = _find_chat_hwnds()
             if hwnds:
                 _apply_chat_window_style(hwnds, capture_hidden=True)
                 if chat_ui is not None:
                     chat_ui.chat_hwnds = hwnds
                     chat_ui._push_ctrl_state()
-                log("chat window: excluded from capture, hidden from taskbar")
+                log("chat window: excluded from capture, hidden from taskbar (%d hwnd)" % len(hwnds))
                 if chat_ui is not None:
                     _start_chat_hotkeys(chat_ui)
                 return
         except Exception:  # noqa: BLE001
             pass
+    log("chat window: could not find window titled %r" % CHAT_WINDOW_TITLE)
 
 
 async def main_async(args, name, key, host_id):
