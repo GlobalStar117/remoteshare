@@ -274,33 +274,7 @@ in Settings → Network route → *Always TCP*.
 | `--encoder` | auto | `auto`, `hardware` (any GPU encoder), `software` (x264) or `vp8` (the old encoder) |
 | `--capture` | auto | Windows: `auto` = DXGI with GDI fallback, or `gdi` |
 | `--turn-tcp` | off | reach the TURN server over TCP (if this host's network blocks UDP) |
-| `--private-browser` / `--no-private-browser` | on | hotkey for a browser only the host sees (see below) |
-| `--private-hotkey` | `Ctrl+Alt+B` (macOS: `Cmd+Alt+B`) | key combo that shows/hides it |
 | `--log FILE` | — | append output to a file |
-
-## Private browser (a window viewers can't see)
-
-A browser window the person at the host can use **while sharing the screen**
-that the stream never captures — for a password manager, a one-time code, an
-email, anything that must stay on the host side only.
-
-- **Open/close it with the hotkey** (`Ctrl+Alt+B`, or `Cmd+Alt+B` on macOS).
-  It's a real browser — navigate anywhere, log in, and logins are kept for
-  next time. A slim bar on each page has back/forward/reload/home and an
-  address box.
-- **How it stays hidden:** the window asks the OS to leave it out of screen
-  capture — `WDA_EXCLUDEFROMCAPTURE` on Windows, `NSWindowSharingNone` on
-  macOS. The compositor enforces this against *every* capture on the machine,
-  including this host's, so viewers see the desktop *behind* the window as if
-  it weren't there. The window shows a green **"Hidden from the shared
-  screen"** badge once that's confirmed; if the OS can't guarantee it (e.g.
-  Windows older than version 2004), it warns you and disables the address box.
-- Needs **pywebview**: `pip install pywebview` (on Windows also the Microsoft
-  Edge WebView2 runtime, already present on Windows 11 and most Windows 10).
-  Without it the hotkey just prints an install hint.
-- It runs as a **separate process** that owns its own window — the only way an
-  app can mark a window off-limits to capture. Login pop-ups are kept inside
-  this one hidden window.
 
 ## Video pipeline (speed)
 - **Capture (Windows):** DXGI Desktop Duplication, the same method Chrome

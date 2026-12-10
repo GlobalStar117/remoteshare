@@ -13,9 +13,6 @@ host sign their WebRTC offer/answer with a key derived from it, so the relay
     python host.py --new-password       # rotate the password
     python host.py --view-only          # screen only, ignore mouse/keyboard
 
-Ctrl+Alt+B (Cmd+Alt+B on macOS) opens a browser only the person at this
-computer can see -- it is left out of the shared screen (needs pywebview).
-
 macOS: grant Screen Recording + Accessibility (+ Microphone for audio) to the
 app that runs this (Terminal, or python for the background agent).
 Windows: nothing to grant; run as administrator to control admin windows.
@@ -53,11 +50,6 @@ IS_WIN = SYSTEM == "Windows"
 OS_NAME = "mac" if IS_MAC else "windows" if IS_WIN else "linux"
 HERE = Path(__file__).resolve().parent
 
-# The private-browser child (--private-window) is a visible GUI app, so it must
-# NOT be turned into a background accessory below.
-IS_PRIVATE_WINDOW = "--private-window" in sys.argv[1:]
-PRIVATE_HOTKEY_DEFAULT = "<cmd>+<alt>+b" if IS_MAC else "<ctrl>+<alt>+b"
-
 if IS_WIN:
     # Physical pixels everywhere: without this, scaled displays (125%, 150%...)
     # make capture and mouse coordinates disagree.
@@ -70,7 +62,7 @@ if IS_WIN:
         except Exception:
             pass
 
-if IS_MAC and not IS_PRIVATE_WINDOW:
+if IS_MAC:
     # No Dock icon: declare this process a background accessory BEFORE
     # pynput/Quartz turn it into a foreground GUI app. Injection still works.
     try:
@@ -905,136 +897,6 @@ class DxgiScreen:
                 pass
 
 
-# --- Private-window masking -------------------------------------------------
-# The private browser (Ctrl+Alt+B) renders as an ordinary window so the host
-# user sees it and WebView2 draws it correctly. To keep it off the shared
-# screen we black out its rectangle in each captured frame here, in software.
-# Unlike the OS "exclude from capture" / "monitor" display-affinity flags, this
-# never touches the window, so it can't break the window's rendering (those
-# flags leave a blank/black window on some machines, notably Windows-on-ARM).
-_MASK_LOCK = threading.Lock()
-_MASK_PROCS = {}            # token -> Popen of a private child whose window to hide
-
-
-def _mask_file(token):
-    return CONF_DIR / ("private-mask-%s.json" % token)
-
-
-def mask_add_proc(token, proc):
-    """Start blacking this child's windows out of the capture. The child
-    reports the handles of its own windows under `token` (a small file in
-    CONF_DIR); matching on that, not on the PID, sidesteps any difference
-    between the PID we launched and the PID that ends up owning the window
-    (venv/launcher shims, GUI backends, Windows-on-ARM)."""
-    if proc is None or not token:
-        return
-    with _MASK_LOCK:
-        _MASK_PROCS[token] = proc
-
-
-def mask_remove(token):
-    if not token:
-        return
-    with _MASK_LOCK:
-        _MASK_PROCS.pop(token, None)
-    try:
-        _mask_file(token).unlink()
-    except OSError:
-        pass
-
-
-def _mask_live_tokens():
-    """Tokens whose child is still running; drop any whose process exited."""
-    with _MASK_LOCK:
-        for tok in [t for t, pr in _MASK_PROCS.items() if pr.poll() is not None]:
-            _MASK_PROCS.pop(tok, None)
-        return tuple(_MASK_PROCS)
-
-
-def _private_window_rects(tokens=None):
-    """Screen rectangles (left, top, right, bottom, physical px) of the private
-    windows to black out. Each private child writes the handles of its own
-    visible windows to its token file; here we read those and ask Windows where
-    each one is right now -- GetWindowRect every frame tracks the window as it
-    moves. Windows only; [] elsewhere or when none are open. The host is
-    per-monitor DPI aware (see top of file), so GetWindowRect lines up with the
-    captured pixels, and it includes the invisible resize border, so the mask
-    slightly over-covers the window (the safe direction: never leaks an edge)."""
-    if tokens is None:
-        tokens = _mask_live_tokens()
-    if not tokens or not IS_WIN:
-        return []
-    import ctypes
-    from ctypes import wintypes
-    u32 = ctypes.WinDLL("user32", use_last_error=True)
-    # Set argtypes/restypes: without them ctypes assumes 32-bit int args and can
-    # mishandle 64-bit HWND handles.
-    u32.IsWindowVisible.argtypes = [wintypes.HWND]
-    u32.IsWindowVisible.restype = wintypes.BOOL
-    u32.IsIconic.argtypes = [wintypes.HWND]
-    u32.IsIconic.restype = wintypes.BOOL
-    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    u32.GetWindowRect.restype = wintypes.BOOL
-    rects, now = [], time.time()
-    for tok in tokens:
-        try:
-            data = json.loads(_mask_file(tok).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if now - data.get("ts", 0) > 5:      # child stopped refreshing: stale
-            continue
-        for hwnd in data.get("hwnds", []):
-            try:
-                hwnd = int(hwnd)
-            except (TypeError, ValueError):
-                continue
-            if not (u32.IsWindowVisible(hwnd) and not u32.IsIconic(hwnd)):
-                continue
-            r = wintypes.RECT()
-            if u32.GetWindowRect(hwnd, ctypes.byref(r)) and r.right > r.left and r.bottom > r.top:
-                rects.append((r.left, r.top, r.right, r.bottom))
-    return rects
-
-
-_MASK_DIAG = {"state": None}
-
-
-def _apply_mask(img, geom):
-    """Black out any private-window rectangles that fall inside this frame.
-    `img` is an (h, w, 4) BGRA array of the region `geom` (whose left/top are
-    the frame's top-left in screen pixels). Returns `img` unchanged when there
-    is nothing to hide, otherwise a masked copy (the captured buffer is often
-    read-only, and the original must stay intact for change detection)."""
-    tokens = _mask_live_tokens()
-    rects = _private_window_rects(tokens) if tokens else []
-    h, w = img.shape[:2]
-    left, top = geom["left"], geom["top"]
-    out, applied = None, 0
-    for rl, rt, rr, rb in rects:
-        x0, y0 = max(0, rl - left), max(0, rt - top)
-        x1, y1 = min(w, rr - left), min(h, rb - top)
-        if x1 > x0 and y1 > y0:
-            if out is None:
-                out = np.array(img, copy=True)
-            out[y0:y1, x0:x1] = 0
-            applied += 1
-    # One log line whenever the picture changes -- enough to explain the host
-    # log without spamming (this runs on every captured frame).
-    state = (bool(tokens), len(rects), applied)
-    if state != _MASK_DIAG["state"]:
-        _MASK_DIAG["state"] = state
-        if applied:
-            log("private mask: hiding %d private window(s) from the shared screen" % applied)
-        elif tokens and rects:
-            log("private mask: a private window is open but on a screen that "
-                "isn't shared (this capture is %dx%d at %d,%d); nothing to hide here"
-                % (w, h, left, top))
-        elif tokens:
-            log("private mask: private browser is running but hasn't reported a "
-                "visible window yet")
-    return out if out is not None else img
-
-
 class ScreenTrack(MediaStreamTrack):
     """Captures one monitor on its own thread and always hands the encoder the
     NEWEST frame (no queue, so no added latency). Unchanged frames are skipped
@@ -1160,7 +1022,6 @@ class ScreenTrack(MediaStreamTrack):
                         changed, prev = prev is None or raw != prev, raw
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
-                        img = _apply_mask(img, self.geom)   # hide private windows
                         frame, black = self._convert(img)
                         if not self._post(self._publish, frame):
                             break
@@ -2335,14 +2196,6 @@ class Session:
             if t == "clipsync":                   # viewer turned clipboard sharing on/off
                 self.clip_on = bool(m.get("on", True))
                 return
-            if t == "chat":                       # open comms channel between viewers
-                text = " ".join(str(m.get("s", "")).split("\n"))
-                text = "".join(c for c in text if c.isprintable()).strip()[:2000]
-                name = "".join(c for c in str(m.get("name", "")) if c.isprintable()).strip()[:40]
-                cid = "".join(c for c in str(m.get("cid", "")) if c.isalnum())[:16]
-                if text:
-                    self.host.broadcast_chat(name or ("Viewer " + self.vid[:4]), text, self.vid, cid)
-                return
             inp = self.input
             if inp is None or self.video is None:
                 return
@@ -2464,18 +2317,6 @@ class Host:
         self.clipboard = Clipboard() if args.clipboard and not args.view_only else None
         self._clip_busy = False
         self.awake = KeepAwake()
-
-    def broadcast_chat(self, name, text, from_vid, cid=""):
-        """Relay a viewer's chat line to every connected viewer (the host is the
-        hub). The chat is an open side-channel in the viewer UI, carried on the
-        control data channel -- it is not part of the shared video. `cid` is the
-        sender's per-page id, echoed so its own viewer can mark the line 'mine'."""
-        msg = {"t": "chat", "name": name, "s": text,
-               "id": from_vid[:6], "cid": cid, "ts": int(time.time() * 1000)}
-        for s in list(self.sessions.values()):
-            if s.connected and not s.closed:
-                s.send(msg)
-        log("chat %s: %s" % (name, text))
 
     def on_viewer_arrived(self, session):
         self.awake.set(True)
@@ -2850,25 +2691,6 @@ def parse():
                         "hosts' DTLS ClientHello is silently rejected by the browser, which "
                         "leaves viewers stuck on 'Connecting' with ICE already connected")
     p.add_argument("--log", default=None, help="append output to this file")
-    p.add_argument("--private-browser", action=argparse.BooleanOptionalAction, default=True,
-                   help="a hotkey opens a browser only the host sees, hidden from viewers "
-                        "(--no-private-browser to disable)")
-    p.add_argument("--private-hotkey", default=PRIVATE_HOTKEY_DEFAULT,
-                   help="hotkey that shows/hides the private browser (default: %(default)s)")
-    p.add_argument("--private-window", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--private-mask-token", default="", help=argparse.SUPPRESS)
-    p.add_argument("--private-hide-mode", choices=("mask", "exclude", "monitor", "off"),
-                   default=("mask" if IS_WIN else "exclude"),
-                   help="how the private browser is hidden from viewers: 'mask' "
-                        "(Windows default; the host blacks out the window's area in "
-                        "the shared screen, so you see the window normally and viewers "
-                        "see a black box -- most reliable), 'exclude' (OS hides it from "
-                        "the capture, but leaves a blank/black window on some machines, "
-                        "e.g. Windows-on-ARM), 'monitor' (OS draws a black box; same "
-                        "rendering risk as exclude), or 'off' (not hidden).")
-    p.add_argument("--private-no-hide", action="store_true",
-                   help="shortcut for --private-hide-mode off (TEST ONLY: viewers CAN "
-                        "see the window)")
     if IS_WIN:
         p.add_argument("--background", choices=("start", "stop", "status"),
                        help="run hidden + at login (start), or stop it")
@@ -2945,597 +2767,6 @@ async def watch_stop(stop_evt):
     log("stopping")
 
 
-# ---- private browser (a window only the host sees) -------------------------
-#
-# A web browser the host operator can use while sharing the screen, that the
-# shared stream never captures. The trick: a window can ask the OS to be left
-# out of screen capture while still being drawn locally --
-#   Windows: SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-#   macOS:   NSWindow.sharingType = NSWindowSharingNone
-# Both are enforced by the compositor against *other* processes' captures
-# (DXGI/GDI on Windows, CGWindowListCreateImage -- what mss uses -- on macOS),
-# so the host's own capture excludes it. You can only set this on a window your
-# process owns, so the browser runs here, in a separate child process started
-# by the hotkey, which owns -- and hides -- its own windows.
-
-HOME_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RemoteShare - Private browser</title>
-<style>
- :root{color-scheme:dark} *{box-sizing:border-box}
- body{margin:0;font:15px/1.5 -apple-system,"Segoe UI",system-ui,sans-serif;background:#0b0d12;
-   color:#e8ecf5;min-height:100vh;display:flex;flex-direction:column;align-items:center;
-   justify-content:center;padding:24px}
- .card{width:100%;max-width:640px}
- h1{font-size:26px;margin:0 0 6px} .sub{color:#9aa4b8;margin:0 0 22px}
- form{display:flex;gap:8px;margin:0 0 14px}
- input{flex:1;height:46px;border-radius:10px;border:1px solid #2a2f3a;background:#11131a;color:#e8ecf5;
-   padding:0 14px;font-size:15px;outline:none} input:focus{border-color:#4c7dff}
- input:disabled{opacity:.5}
- button{height:46px;padding:0 18px;border:0;border-radius:10px;background:#4c7dff;color:#fff;
-   font-size:15px;font-weight:600;cursor:pointer} button:disabled{opacity:.5;cursor:default}
- .pill{display:inline-flex;align-items:center;gap:8px;padding:7px 13px;border-radius:999px;
-   font-size:13px;font-weight:600;margin-bottom:20px}
- .ok{background:#0e2a1b;color:#7CFFB2;border:1px solid #1c5438}
- .warn{background:#2c0f12;color:#ff9ba3;border:1px solid #5e2026}
- .dot{width:9px;height:9px;border-radius:50%;background:currentColor}
- .links a{color:#9fb4ff;text-decoration:none;margin-right:16px;font-size:14px}
- .note{color:#6b7488;font-size:13px;margin-top:18px}
- kbd{background:#1b1f29;border:1px solid #2a2f3a;border-radius:6px;padding:2px 7px;font-size:12px}
-</style></head>
-<body><div id="__rs_home"></div>
-<div class="card">
- <div id="status" class="pill warn"><span class="dot"></span><span id="statustext">Checking.</span></div>
- <h1>Private browser</h1>
- <p class="sub">Only this computer can see this window. It is never part of the shared screen.</p>
- <form id="go"><input id="url" placeholder="Search or type a web address" autofocus spellcheck="false"><button id="goBtn">Open</button></form>
- <div class="links">
-   <a href="#" data-u="https://mail.google.com">Gmail</a>
-   <a href="#" data-u="https://drive.google.com">Drive</a>
-   <a href="#" data-u="https://github.com">GitHub</a>
-   <a href="#" data-u="https://duckduckgo.com">Search</a>
- </div>
- <p class="note" id="hint">Logins are kept for next time. This window is hidden from everyone watching.</p>
-</div>
-<script>
- function api(){ return (window.pywebview && window.pywebview.api) || null; }
- function nav(u){ var a=api(); if(a) a.nav(u); }
- function setStatus(){
-   var a=api(); if(!a){ setTimeout(setStatus,200); return; }
-   a.status().then(function(s){
-     var el=document.getElementById('status'), t=document.getElementById('statustext'),
-         u=document.getElementById('url'), b=document.getElementById('goBtn');
-     if(s.mode==='exclude'){el.className='pill ok';t.textContent='Hidden from the shared screen';}
-     else if(s.mode==='mask'){el.className='pill ok';t.textContent='Hidden (viewers see a blank box here)';}
-     else if(s.mode==='monitor'){el.className='pill ok';t.textContent='Hidden (shows as a blank area to viewers)';}
-     else if(s.mode==='unknown'){setTimeout(setStatus,250);return;}
-     else{el.className='pill warn';t.textContent='WARNING: could not hide this window - do not type secrets';
-          u.disabled=true;b.disabled=true;
-          document.getElementById('hint').textContent='This window may be visible to viewers.';}
-   });
- }
- window.addEventListener('pywebviewready', setStatus); setTimeout(setStatus,400);
- document.getElementById('go').addEventListener('submit', function(e){
-   e.preventDefault(); nav(document.getElementById('url').value); });
- Array.prototype.forEach.call(document.querySelectorAll('.links a'), function(a){
-   a.addEventListener('click', function(e){ e.preventDefault(); nav(a.dataset.u); }); });
-</script></body></html>"""
-
-# Injected into every site after it loads: a slim bar (back/forward/reload/home
-# + address) and a nudge to keep pop-ups (logins) inside this one hidden window.
-TOOLBAR_JS = r"""(function(){
-  if(document.getElementById('__rs_home')) return;           // the home page has its own UI
-  try{ window.open=function(u){ if(u) location.href=u; return window; }; }catch(e){}
-  document.addEventListener('click',function(e){
-    var a=e.target&&e.target.closest&&e.target.closest('a[target]'); if(a) a.removeAttribute('target');
-  },true);
-  if(document.getElementById('__rs_bar')) return;
-  function el(t){return document.createElement(t);}
-  var bar=el('div'); bar.id='__rs_bar'; var s=bar.style;
-  s.position='fixed';s.top='0';s.left='0';s.right='0';s.height='38px';s.zIndex='2147483647';
-  s.display='flex';s.alignItems='center';s.gap='6px';s.padding='0 8px';s.background='#11131a';
-  s.borderBottom='1px solid #2a2f3a';s.boxShadow='0 1px 8px rgba(0,0,0,.45)';
-  s.font='13px -apple-system,Segoe UI,system-ui,sans-serif';
-  function btn(txt,fn){var b=el('button');b.textContent=txt;var x=b.style;x.cursor='pointer';x.border='0';
-    x.background='#222733';x.color='#e8ecf5';x.height='26px';x.minWidth='32px';x.borderRadius='6px';
-    x.fontSize='15px';b.onmousedown=function(e){e.preventDefault();};b.onclick=fn;return b;}
-  bar.appendChild(btn('☰', function(){ var a=window.pywebview&&window.pywebview.api; if(a) a.home(); }));
-  bar.appendChild(btn('◀', function(){ history.back(); }));
-  bar.appendChild(btn('▶', function(){ history.forward(); }));
-  bar.appendChild(btn('↻', function(){ location.reload(); }));
-  var inp=el('input'); var i=inp.style; i.flex='1';i.height='26px';i.borderRadius='6px';
-  i.border='1px solid #2a2f3a';i.background='#0b0d12';i.color='#e8ecf5';i.padding='0 10px';
-  i.fontSize='13px';i.outline='none'; inp.value=location.href; inp.spellcheck=false;
-  inp.addEventListener('keydown',function(e){ if(e.key==='Enter'){ var a=window.pywebview&&window.pywebview.api;
-    if(a) a.nav(inp.value); } });
-  inp.addEventListener('focus',function(){ inp.select(); });
-  bar.appendChild(inp);
-  var tag=el('span'); tag.textContent='PRIVATE'; var g=tag.style; g.color='#7CFFB2';g.fontWeight='700';
-  g.fontSize='11px';g.letterSpacing='.5px';g.padding='0 4px'; bar.appendChild(tag);
-  document.documentElement.appendChild(bar);
-  if(document.body){ document.body.style.marginTop='38px'; }
-})();"""
-
-
-def _private_profile_dir():
-    d = CONF_DIR / "private-browser"
-    d.mkdir(parents=True, exist_ok=True)
-    return str(d)
-
-
-def _write_mask_hwnds(token):
-    """Run in a private child (mask mode): keep writing the handles of this
-    process's own visible, non-minimized top-level windows to its token file so
-    the host can black them out of the shared screen. Refreshes a few times a
-    second so a login pop-up is covered the moment it appears. The host (and the
-    staleness guard on the file) handle cleanup; this daemon thread dies with
-    the process."""
-    import ctypes
-    from ctypes import wintypes
-    u32 = ctypes.WinDLL("user32", use_last_error=True)
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    u32.IsWindowVisible.argtypes = [wintypes.HWND]
-    u32.IsWindowVisible.restype = wintypes.BOOL
-    u32.IsIconic.argtypes = [wintypes.HWND]
-    u32.IsIconic.restype = wintypes.BOOL
-    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    mypid = k32.GetCurrentProcessId()
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    path = _mask_file(token)
-    try:
-        CONF_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    while True:
-        found = []
-
-        def cb(hwnd, _lp):
-            if u32.IsWindowVisible(hwnd) and not u32.IsIconic(hwnd):
-                wpid = wintypes.DWORD()
-                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-                if wpid.value == mypid:
-                    found.append(int(hwnd))
-            return True
-        try:
-            u32.EnumWindows(proto(cb), 0)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"ts": time.time(), "hwnds": found}),
-                           encoding="utf-8")
-            os.replace(str(tmp), str(path))
-        except OSError:
-            pass
-        time.sleep(0.3)
-
-
-def _hotkey_label(hk):
-    names = {"ctrl": "Ctrl", "alt": "Alt", "cmd": "Cmd", "shift": "Shift", "super": "Win"}
-    out = []
-    for p in hk.split("+"):
-        p = p.strip().strip("<>")
-        out.append(names.get(p.lower(), p.upper() if len(p) == 1 else p.capitalize()))
-    return "+".join(out)
-
-
-def _parse_win_hotkey(hk):
-    """Turn '<ctrl>+<alt>+b' into (modifiers, virtual-key) for RegisterHotKey."""
-    mods_by_name = {"ctrl": 0x0002, "control": 0x0002, "alt": 0x0001,
-                    "shift": 0x0004, "cmd": 0x0008, "super": 0x0008, "win": 0x0008}
-    fkeys = {"f%d" % i: 0x70 + (i - 1) for i in range(1, 25)}
-    special = {"space": 0x20, "enter": 0x0D, "return": 0x0D, "tab": 0x09,
-               "esc": 0x1B, "escape": 0x1B, "ins": 0x2D, "insert": 0x2D,
-               "del": 0x2E, "delete": 0x2E, "home": 0x24, "end": 0x23}
-    mods = 0
-    vk = None
-    for part in hk.split("+"):
-        p = part.strip().strip("<>").lower()
-        if not p:
-            continue
-        if p in mods_by_name:
-            mods |= mods_by_name[p]
-        elif p in fkeys:
-            vk = fkeys[p]
-        elif p in special:
-            vk = special[p]
-        elif len(p) == 1:
-            vk = ord(p.upper())          # VK code == ASCII of the uppercase letter/digit
-        else:
-            raise ValueError("unsupported key %r" % p)
-    if vk is None:
-        raise ValueError("no main key in hotkey %r" % hk)
-    return mods, vk
-
-
-def run_private_window(args):
-    """Child process (--private-window): a real browser window the host can use
-    that viewers never see. By default ('mask' mode) it renders as an ordinary
-    window and the host process blacks out its rectangle in the shared screen;
-    the other modes ask the OS to hide the window itself. Runs the GUI loop on
-    this process's main thread. Needs pywebview (optional)."""
-    try:
-        import webview
-    except Exception as e:  # noqa: BLE001
-        log("private browser needs pywebview:  pip install pywebview"
-            + ("  (and the Microsoft Edge WebView2 runtime)" if IS_WIN else ""))
-        log("  import error: %r" % e)
-        return
-    try:
-        import importlib.metadata as _md
-        _pyver = _md.version("pywebview")
-    except Exception:  # noqa: BLE001
-        _pyver = getattr(webview, "__version__", "?")
-    log("private window: starting (pywebview %s, python %s, %s)"
-        % (_pyver, sys.version.split()[0], sys.platform))
-
-    if IS_WIN:
-        # WebView2's GPU path renders a blank/black window on some machines
-        # (notably Snapdragon/Windows-on-ARM, and when the window is excluded
-        # from capture). Software rendering is reliable and this browser is
-        # light. Must be set before WebView2 starts.
-        os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                              "--disable-gpu --disable-gpu-compositing")
-
-    state = {"mode": "unknown"}          # exclude | monitor | none | unknown
-    win = {"w": None}                    # holds the Window WITHOUT putting it on
-    #                                      the js_api: pywebview serialises the api
-    #                                      object, and a Window attribute makes it
-    #                                      recurse into the native WebView2 control
-    #                                      ("maximum recursion depth exceeded" /
-    #                                      "CoreWebView2 ... UI thread"), which
-    #                                      crashes the bridge so no window appears.
-
-    def normalize(u):
-        u = (u or "").strip()
-        if not u:
-            return None
-        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", u) or u.startswith(("about:", "data:")):
-            return u
-        if re.match(r"^localhost(:\d+)?(/|$)", u) or re.match(r"^127\.0\.0\.1", u):
-            return "http://" + u
-        if " " not in u and "." in u and not u.startswith("."):
-            return "https://" + u
-        return "https://duckduckgo.com/?q=" + urllib.parse.quote(u)
-
-    class Api:
-        def status(self):
-            return state
-
-        def home(self):
-            if win["w"] is not None:
-                win["w"].load_html(HOME_HTML)
-            return True
-
-        def nav(self, u):
-            if state["mode"] in ("none", "unknown"):
-                return {"ok": False, "error": "not-hidden"}
-            t = normalize(u)
-            if t and win["w"] is not None:
-                win["w"].load_url(t)
-            return {"ok": bool(t), "url": t}
-
-    api = Api()
-    try:
-        window = webview.create_window(
-            "RemoteShare - PRIVATE (hidden from viewers)", html=HOME_HTML,
-            js_api=api, width=1180, height=820, min_size=(640, 420))
-    except Exception:  # noqa: BLE001
-        import traceback
-        log("private browser: could not create the window:\n"
-            + traceback.format_exc())
-        return
-    win["w"] = window
-
-    try:
-        window.events.shown += lambda: log("private browser: window shown")
-        window.events.closed += lambda: log("private browser: window was closed")
-    except Exception:  # noqa: BLE001
-        pass
-
-    def inject(_=None):
-        try:
-            window.evaluate_js(TOOLBAR_JS)
-        except Exception:  # noqa: BLE001
-            pass
-    window.events.loaded += inject
-
-    hide_mode = "off" if getattr(args, "private_no_hide", False) \
-        else getattr(args, "private_hide_mode", "mask" if IS_WIN else "exclude")
-
-    if hide_mode == "off":
-        state["mode"] = "none"
-        log("private browser: NOT hiding from capture (hide-mode off; "
-            "viewers CAN see this window)")
-    elif hide_mode == "mask" and IS_WIN:
-        # The window renders normally (no display-affinity flag, which is what
-        # breaks WebView2 on some machines). The host process blacks out this
-        # window's rectangle in the shared screen instead -- so viewers see a
-        # black box while the host user sees the real window. We just publish
-        # our own window handles for the host to find (keyed by the token it
-        # gave us, so it works regardless of any PID difference).
-        state["mode"] = "mask"
-        log("private browser: hidden by host-side masking (the shared screen "
-            "blacks out this window; you see it normally)")
-        token = getattr(args, "private_mask_token", "") or ""
-        if token:
-            threading.Thread(target=_write_mask_hwnds, args=(token,),
-                             name="private-mask-report", daemon=True).start()
-    elif IS_WIN:
-        WDA_NONE = 0x00
-        affinity = 0x11 if hide_mode == "exclude" else 0x01   # EXCLUDE vs MONITOR
-
-        def tagger():
-            import ctypes
-            from ctypes import wintypes
-            u32 = ctypes.WinDLL("user32", use_last_error=True)
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
-            u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
-            u32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-            u32.GetWindowDisplayAffinity.restype = wintypes.BOOL
-            pid = k32.GetCurrentProcessId()
-            proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-            logged = {"done": False}
-            reset_done = set()        # hwnds we've run the NONE->affinity reset on
-
-            def affinity_of(hwnd):
-                v = wintypes.DWORD(0xFFFFFFFF)
-                if u32.GetWindowDisplayAffinity(hwnd, ctypes.byref(v)):
-                    return v.value
-                return None
-
-            while True:
-                seen = {"any": False, "ok": False, "val": None}
-
-                def cb(hwnd, _lp):
-                    wpid = wintypes.DWORD()
-                    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-                    if wpid.value == pid and u32.IsWindowVisible(hwnd):
-                        seen["any"] = True
-                        # EXCLUDEFROMCAPTURE can get stuck "reported excluded but
-                        # captured as a black box" (see reference). Clearing to
-                        # NONE and re-applying, once per window, forces true
-                        # exclusion (desktop shows through). The window shows only
-                        # the non-sensitive home page at this point.
-                        if hwnd not in reset_done:
-                            u32.SetWindowDisplayAffinity(hwnd, WDA_NONE)
-                            reset_done.add(hwnd)
-                        u32.SetWindowDisplayAffinity(hwnd, affinity)
-                        val = affinity_of(hwnd)
-                        seen["val"] = val
-                        if val == affinity:
-                            seen["ok"] = True
-                    return True
-                try:
-                    u32.EnumWindows(proto(cb), 0)
-                except Exception:  # noqa: BLE001
-                    pass
-                # Only decide once we've actually found our own visible window,
-                # so the page keeps showing "checking" until then (never a false
-                # "not hidden" during the moment before the window exists).
-                if seen["any"]:
-                    mode = hide_mode if seen["ok"] else "none"
-                    if mode != "none" or state["mode"] == "unknown":
-                        state["mode"] = mode
-                    if not logged["done"]:
-                        logged["done"] = True
-                        names = {0x00: "NONE", 0x01: "MONITOR", 0x11: "EXCLUDEFROMCAPTURE"}
-                        log("private browser: capture-hide = %s (GetWindowDisplayAffinity "
-                            "reports %s)" % (mode, names.get(seen["val"], seen["val"])))
-                time.sleep(0.2)
-        threading.Thread(target=tagger, name="private-affinity", daemon=True).start()
-    elif IS_MAC:
-        def on_shown():
-            try:
-                from AppKit import NSApplication
-                from Foundation import NSTimer
-            except Exception as e:  # noqa: BLE001
-                state["mode"] = "none"
-                log("private browser: can't hide the window (%s)" % e)
-                return
-            app = NSApplication.sharedApplication()
-
-            def apply(_timer=None):
-                mode = "none"
-                for w in app.windows():
-                    try:
-                        w.setSharingType_(0)               # NSWindowSharingNone
-                        if w.sharingType() == 0:
-                            mode = "exclude"
-                    except Exception:  # noqa: BLE001
-                        pass
-                if mode != "none" or state["mode"] == "unknown":
-                    state["mode"] = mode
-            apply()
-            # Re-apply so any login pop-up window is hidden the moment it opens.
-            NSTimer.scheduledTimerWithTimeInterval_repeats_block_(0.3, True, apply)
-        window.events.shown += on_shown
-    else:
-        state["mode"] = "none"
-
-    try:
-        try:
-            webview.start(private_mode=False, storage_path=_private_profile_dir())
-        except TypeError:
-            webview.start()
-    except Exception:  # noqa: BLE001
-        import traceback
-        log("private browser failed to open (GUI backend error -- on Windows "
-            "this is usually a missing Microsoft Edge WebView2 runtime):\n"
-            + traceback.format_exc())
-        return
-    log("private browser: window closed")
-
-
-class PrivateBrowser:
-    """Host side: a global hotkey toggles the private browser child process."""
-
-    def __init__(self, hotkey, log_path, hide_mode="mask"):
-        self.hotkey = hotkey
-        self.log_path = log_path
-        self.hide_mode = hide_mode
-        self.proc = None
-        self.listener = None
-        self._win_tid = None
-        self._mask_token = None
-        self.lock = threading.Lock()
-
-    def _alive(self):
-        return self.proc is not None and self.proc.poll() is None
-
-    def toggle(self):
-        with self.lock:
-            if self._alive():
-                try:
-                    self.proc.terminate()
-                except Exception:  # noqa: BLE001
-                    pass
-                mask_remove(self._mask_token)
-                self._mask_token = None
-                self.proc = None
-                log("private browser: closed")
-                return
-            if importlib.util.find_spec("webview") is None:
-                log("private browser needs pywebview:  pip install pywebview"
-                    + ("  (and the Microsoft Edge WebView2 runtime)" if IS_WIN else ""))
-                return
-            exe = sys.executable
-            if IS_WIN:
-                pyw = Path(sys.executable).with_name("pythonw.exe")
-                if pyw.exists():
-                    exe = str(pyw)
-            token = ("%d-%d" % (os.getpid(), int(time.time() * 1000))
-                     if self.hide_mode == "mask" and IS_WIN else "")
-            argv = [exe, str(HERE / "host.py"), "--private-window",
-                    "--private-hide-mode", self.hide_mode]
-            if token:
-                argv += ["--private-mask-token", token]
-            kw = {}
-            if IS_WIN:
-                kw["creationflags"] = 0x08000000           # CREATE_NO_WINDOW
-            # The child has no console of its own, so capture its output to a
-            # file: otherwise a missing WebView2 runtime or a pywebview crash
-            # (the window silently never appears) leaves no trace to debug.
-            errlog = CONF_DIR / "private-browser.log"
-            try:
-                logf = open(errlog, "w", encoding="utf-8")
-            except Exception:  # noqa: BLE001
-                logf = None
-            try:
-                self.proc = subprocess.Popen(
-                    argv, stdout=(logf or subprocess.DEVNULL),
-                    stderr=subprocess.STDOUT, **kw)
-                if token:
-                    self._mask_token = token
-                    mask_add_proc(token, self.proc)   # host blacks out its window
-                log("private browser: opening… if no window appears, see %s"
-                    % errlog)
-            except Exception as e:  # noqa: BLE001
-                log("couldn't open the private browser:", e)
-            finally:
-                if logf is not None:
-                    logf.close()
-
-    def start(self):
-        # On Windows the OS RegisterHotKey API is far more reliable than
-        # pynput's keyboard hook (which can silently fail to match a
-        # modifier+letter combo); fall back to pynput if it can't be used.
-        if IS_WIN and self._start_win_hotkey():
-            return
-        self._start_pynput_hotkey()
-
-    def _start_win_hotkey(self):
-        import queue
-        import ctypes
-        from ctypes import wintypes
-        try:
-            mods, vk = _parse_win_hotkey(self.hotkey)
-        except Exception as e:  # noqa: BLE001
-            log("can't use hotkey %r on Windows (%s); trying key listener"
-                % (self.hotkey, e))
-            return False
-        ready = queue.Queue()
-
-        def runner():
-            user32 = ctypes.WinDLL("user32", use_last_error=True)
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            self._win_tid = k32.GetCurrentThreadId()
-            MOD_NOREPEAT = 0x4000
-            if not user32.RegisterHotKey(None, 1, mods | MOD_NOREPEAT, vk):
-                ready.put(ctypes.get_last_error())
-                return
-            ready.put(0)
-            WM_HOTKEY = 0x0312
-            msg = wintypes.MSG()
-            try:
-                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                    if msg.message == WM_HOTKEY:
-                        try:
-                            self.toggle()
-                        except Exception as e:  # noqa: BLE001
-                            log("private browser hotkey error: %r" % e)
-                    user32.TranslateMessage(ctypes.byref(msg))
-                    user32.DispatchMessageW(ctypes.byref(msg))
-            finally:
-                user32.UnregisterHotKey(None, 1)
-
-        t = threading.Thread(target=runner, name="private-hotkey", daemon=True)
-        t.start()
-        self.listener = t
-        try:
-            err = ready.get(timeout=3)
-        except queue.Empty:
-            err = -1
-        if err == 0:
-            log("private browser: press %s for a browser only you can see"
-                % _hotkey_label(self.hotkey))
-            return True
-        if err == 1409:            # ERROR_HOTKEY_ALREADY_REGISTERED
-            log("the hotkey %s is already in use by another app; choose another "
-                "with --private-hotkey" % _hotkey_label(self.hotkey))
-        else:
-            log("native hotkey registration failed (error %s); trying key listener"
-                % err)
-        self._win_tid = None
-        return False
-
-    def _start_pynput_hotkey(self):
-        try:
-            from pynput import keyboard
-            self.listener = keyboard.GlobalHotKeys({self.hotkey: self.toggle})
-            self.listener.daemon = True
-            self.listener.start()
-            log("private browser: press %s for a browser only you can see" % _hotkey_label(self.hotkey))
-        except Exception as e:  # noqa: BLE001
-            log("couldn't set the private-browser hotkey \"%s\" (%s)" % (self.hotkey, e))
-
-    def stop(self):
-        if self._win_tid:
-            try:
-                import ctypes
-                ctypes.WinDLL("user32").PostThreadMessageW(
-                    self._win_tid, 0x0012, 0, 0)        # WM_QUIT
-            except Exception:  # noqa: BLE001
-                pass
-            self._win_tid = None
-        elif self.listener is not None and hasattr(self.listener, "stop"):
-            try:
-                self.listener.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        with self.lock:
-            if self._alive():
-                try:
-                    self.proc.terminate()
-                except Exception:  # noqa: BLE001
-                    pass
-            mask_remove(self._mask_token)
-            self._mask_token = None
-            self.proc = None
-
-
 async def main_async(args, name, key, host_id):
     host = Host(args, name, key, host_id)
     stop_evt = asyncio.Event()
@@ -3568,9 +2799,6 @@ def main():
     args = parse()
     if args.log:
         redirect_log(args.log)
-    if args.private_window:                    # child process: just the browser window
-        run_private_window(args)
-        return
     if IS_WIN and getattr(args, "background", None):
         windows_background(args.background, passthrough_args())
         return
@@ -3659,15 +2887,8 @@ def main():
                                else "GDI" if IS_WIN else "macOS screen capture"))
     print("   audio    : %s" % (args.audio_source if args.audio else "off"))
     print("   control  : %s" % ("VIEW ONLY" if args.view_only else "mouse + keyboard"))
-    print("   private  : %s" % ("%s opens a browser only you see (hide: %s)"
-                                % (_hotkey_label(args.private_hotkey), args.private_hide_mode)
-                                if args.private_browser else "off"))
     print("=" * 60, flush=True)
 
-    pb = None
-    if args.private_browser:
-        pb = PrivateBrowser(args.private_hotkey, args.log, args.private_hide_mode)
-        pb.start()
     try:
         while True:
             try:
@@ -3679,8 +2900,6 @@ def main():
                 log("crashed (%s: %s); restarting in 5s" % (e.__class__.__name__, e))
                 time.sleep(5)
     finally:
-        if pb is not None:
-            pb.stop()
         lock.release()
 
 
