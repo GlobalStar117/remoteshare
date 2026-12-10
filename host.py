@@ -905,6 +905,94 @@ class DxgiScreen:
                 pass
 
 
+# --- Private-window masking -------------------------------------------------
+# The private browser (Ctrl+Alt+B) renders as an ordinary window so the host
+# user sees it and WebView2 draws it correctly. To keep it off the shared
+# screen we black out its rectangle in each captured frame here, in software.
+# Unlike the OS "exclude from capture" / "monitor" display-affinity flags, this
+# never touches the window, so it can't break the window's rendering (those
+# flags leave a blank/black window on some machines, notably Windows-on-ARM).
+_MASK_LOCK = threading.Lock()
+_MASK_PROCS = {}            # pid -> Popen of a private child whose window to hide
+
+
+def mask_add_proc(proc):
+    """Start blacking this child process's windows out of the capture."""
+    if proc is None or getattr(proc, "pid", None) is None:
+        return
+    with _MASK_LOCK:
+        _MASK_PROCS[proc.pid] = proc
+
+
+def mask_remove_pid(pid):
+    with _MASK_LOCK:
+        _MASK_PROCS.pop(pid, None)
+
+
+def _mask_live_pids():
+    """PIDs still running; drop any whose process exited (so a reused PID is
+    never masked by mistake)."""
+    with _MASK_LOCK:
+        for pid in [p for p, pr in _MASK_PROCS.items() if pr.poll() is not None]:
+            _MASK_PROCS.pop(pid, None)
+        return frozenset(_MASK_PROCS)
+
+
+def _private_window_rects():
+    """Screen rectangles (left, top, right, bottom, physical px) of the visible
+    top-level windows owned by a private child, for masking. Windows only; []
+    elsewhere or when none are open. The host is per-monitor DPI aware (see top
+    of file), so GetWindowRect lines up with the captured pixels. GetWindowRect
+    includes the invisible resize border, so the mask slightly over-covers the
+    window -- which is the safe direction (never leaks an edge)."""
+    pids = _mask_live_pids()
+    if not pids or not IS_WIN:
+        return []
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    rects = []
+    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(hwnd, _lp):
+        if not u32.IsWindowVisible(hwnd):
+            return True
+        wpid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+        if wpid.value in pids:
+            r = wintypes.RECT()
+            if u32.GetWindowRect(hwnd, ctypes.byref(r)) and r.right > r.left and r.bottom > r.top:
+                rects.append((r.left, r.top, r.right, r.bottom))
+        return True
+    try:
+        u32.EnumWindows(proto(cb), 0)
+    except Exception:  # noqa: BLE001
+        return []
+    return rects
+
+
+def _apply_mask(img, geom):
+    """Black out any private-window rectangles that fall inside this frame.
+    `img` is an (h, w, 4) BGRA array of the region `geom` (whose left/top are
+    the frame's top-left in screen pixels). Returns `img` unchanged when there
+    is nothing to hide, otherwise a masked copy (the captured buffer is often
+    read-only, and the original must stay intact for change detection)."""
+    rects = _private_window_rects()
+    if not rects:
+        return img
+    h, w = img.shape[:2]
+    left, top = geom["left"], geom["top"]
+    out = None
+    for rl, rt, rr, rb in rects:
+        x0, y0 = max(0, rl - left), max(0, rt - top)
+        x1, y1 = min(w, rr - left), min(h, rb - top)
+        if x1 > x0 and y1 > y0:
+            if out is None:
+                out = np.array(img, copy=True)
+            out[y0:y1, x0:x1] = 0
+    return out if out is not None else img
+
+
 class ScreenTrack(MediaStreamTrack):
     """Captures one monitor on its own thread and always hands the encoder the
     NEWEST frame (no queue, so no added latency). Unchanged frames are skipped
@@ -1030,6 +1118,7 @@ class ScreenTrack(MediaStreamTrack):
                         changed, prev = prev is None or raw != prev, raw
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
+                        img = _apply_mask(img, self.geom)   # hide private windows
                         frame, black = self._convert(img)
                         if not self._post(self._publish, frame):
                             break
@@ -2705,13 +2794,15 @@ def parse():
     p.add_argument("--private-hotkey", default=PRIVATE_HOTKEY_DEFAULT,
                    help="hotkey that shows/hides the private browser (default: %(default)s)")
     p.add_argument("--private-window", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--private-hide-mode", choices=("exclude", "monitor", "off"),
-                   default="exclude",
-                   help="how the private browser is hidden from viewers: 'exclude' "
-                        "(invisible in the capture; best, but breaks the window's "
-                        "rendering on some machines), 'monitor' (you see it normally, "
-                        "viewers see a black box where it is), or 'off' (not hidden). "
-                        "Try 'monitor' if the window never appears with 'exclude'.")
+    p.add_argument("--private-hide-mode", choices=("mask", "exclude", "monitor", "off"),
+                   default=("mask" if IS_WIN else "exclude"),
+                   help="how the private browser is hidden from viewers: 'mask' "
+                        "(Windows default; the host blacks out the window's area in "
+                        "the shared screen, so you see the window normally and viewers "
+                        "see a black box -- most reliable), 'exclude' (OS hides it from "
+                        "the capture, but leaves a blank/black window on some machines, "
+                        "e.g. Windows-on-ARM), 'monitor' (OS draws a black box; same "
+                        "rendering risk as exclude), or 'off' (not hidden).")
     p.add_argument("--private-no-hide", action="store_true",
                    help="shortcut for --private-hide-mode off (TEST ONLY: viewers CAN "
                         "see the window)")
@@ -2852,6 +2943,7 @@ HOME_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8">
      var el=document.getElementById('status'), t=document.getElementById('statustext'),
          u=document.getElementById('url'), b=document.getElementById('goBtn');
      if(s.mode==='exclude'){el.className='pill ok';t.textContent='Hidden from the shared screen';}
+     else if(s.mode==='mask'){el.className='pill ok';t.textContent='Hidden (viewers see a blank box here)';}
      else if(s.mode==='monitor'){el.className='pill ok';t.textContent='Hidden (shows as a blank area to viewers)';}
      else if(s.mode==='unknown'){setTimeout(setStatus,250);return;}
      else{el.className='pill warn';t.textContent='WARNING: could not hide this window - do not type secrets';
@@ -2948,9 +3040,10 @@ def _parse_win_hotkey(hk):
 
 def run_private_window(args):
     """Child process (--private-window): a real browser window the host can use
-    that the shared screen never captures. Owns its own window, so it can mark
-    it 'exclude from capture', and runs the GUI loop on this process's main
-    thread. Needs pywebview (optional)."""
+    that viewers never see. By default ('mask' mode) it renders as an ordinary
+    window and the host process blacks out its rectangle in the shared screen;
+    the other modes ask the OS to hide the window itself. Runs the GUI loop on
+    this process's main thread. Needs pywebview (optional)."""
     try:
         import webview
     except Exception as e:  # noqa: BLE001
@@ -3038,12 +3131,21 @@ def run_private_window(args):
     window.events.loaded += inject
 
     hide_mode = "off" if getattr(args, "private_no_hide", False) \
-        else getattr(args, "private_hide_mode", "exclude")
+        else getattr(args, "private_hide_mode", "mask" if IS_WIN else "exclude")
 
     if hide_mode == "off":
         state["mode"] = "none"
         log("private browser: NOT hiding from capture (hide-mode off; "
             "viewers CAN see this window)")
+    elif hide_mode == "mask" and IS_WIN:
+        # The window renders normally (no display-affinity flag, which is what
+        # breaks WebView2 on some machines). The host process blacks out this
+        # window's rectangle in the shared screen instead -- so viewers see a
+        # black box while the host user sees the real window. Nothing to do in
+        # the child beyond telling the toolbar it's hidden.
+        state["mode"] = "mask"
+        log("private browser: hidden by host-side masking (the shared screen "
+            "blacks out this window; you see it normally)")
     elif IS_WIN:
         affinity = 0x11 if hide_mode == "exclude" else 0x01   # EXCLUDE vs MONITOR
 
@@ -3131,7 +3233,7 @@ def run_private_window(args):
 class PrivateBrowser:
     """Host side: a global hotkey toggles the private browser child process."""
 
-    def __init__(self, hotkey, log_path, hide_mode="exclude"):
+    def __init__(self, hotkey, log_path, hide_mode="mask"):
         self.hotkey = hotkey
         self.log_path = log_path
         self.hide_mode = hide_mode
@@ -3146,10 +3248,12 @@ class PrivateBrowser:
     def toggle(self):
         with self.lock:
             if self._alive():
+                pid = self.proc.pid
                 try:
                     self.proc.terminate()
                 except Exception:  # noqa: BLE001
                     pass
+                mask_remove_pid(pid)
                 self.proc = None
                 log("private browser: closed")
                 return
@@ -3179,6 +3283,8 @@ class PrivateBrowser:
                 self.proc = subprocess.Popen(
                     argv, stdout=(logf or subprocess.DEVNULL),
                     stderr=subprocess.STDOUT, **kw)
+                if self.hide_mode == "mask" and IS_WIN:
+                    mask_add_proc(self.proc)   # host blacks out its window
                 log("private browser: opening… if no window appears, see %s"
                     % errlog)
             except Exception as e:  # noqa: BLE001
@@ -3276,10 +3382,12 @@ class PrivateBrowser:
                 pass
         with self.lock:
             if self._alive():
+                pid = self.proc.pid
                 try:
                     self.proc.terminate()
                 except Exception:  # noqa: BLE001
                     pass
+                mask_remove_pid(pid)
             self.proc = None
 
 
