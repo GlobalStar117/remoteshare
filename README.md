@@ -279,6 +279,7 @@ in Settings → Network route → *Always TCP*.
 | `--no-download` | off | viewers may upload to the host but not download from it |
 | `--files-browse` | off | **exposes the whole machine** — viewers browse every folder and download any file (password-gated) |
 | `--no-files` | off | turn file transfer off entirely |
+| `--chat-ui` | off | open a chat **app window** on the host (chromeless, `127.0.0.1`, local only) |
 
 ## File transfer
 Both directions are **on by default** (foreground or background) over a
@@ -303,6 +304,21 @@ host creates on start so you have somewhere to drop files to share.
 - Transfers show per-file progress and speed and can be cancelled mid-flight;
   input, video and clipboard are never held up (own channel). Large uploads
   stream straight to disk on the host.
+
+## Session chat
+An open text channel between the host and everyone watching, carried on the
+control data channel — never in the shared video.
+
+- **Viewers**: the 💬 button docks a chat panel **beside the screen** (the video
+  shrinks to make room, it is not a floating modal) — open or close it anytime.
+  Messages show sender avatars; the host's messages are tagged **HOST**.
+- **Host, in a terminal**: every message prints in the host's console, and the
+  operator can type a line + Enter to reply to everyone (tagged Host).
+- **Host, an app window** (`--chat-ui`): opens a standalone, chromeless chat
+  window on the host (no tabs, no address bar — its own app window), served
+  locally on `127.0.0.1` and token-gated. A proper UI to read and send,
+  matching the viewer's design. In background mode, incoming messages still
+  appear in `host.log`.
 
 ## Video pipeline (speed)
 - **Capture (Windows):** DXGI Desktop Duplication, the same method Chrome

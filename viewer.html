@@ -192,10 +192,12 @@
             background: var(--red); color: #fff; border-radius: 9px; font-size: 10px; line-height: 16px; text-align: center;
             font-weight: 700; box-shadow: 0 0 0 2px var(--panel, #15181f); }
   .unread.hide { display: none; }
-  #chatpanel { position: absolute; top: 52px; right: 8px; z-index: 41; width: min(370px, calc(100vw - 16px)); height: min(68vh, 580px);
-    display: flex; flex-direction: column; background: var(--panel2); border: 1px solid var(--line); border-radius: 16px;
-    box-shadow: 0 24px 60px rgba(0,0,0,.6); overflow: hidden; }
+  /* docked beside the screen (not a floating modal): the stage makes room for it */
+  #chatpanel { position: absolute; top: 46px; right: 0; bottom: 0; z-index: 20; width: min(360px, 42vw);
+    display: flex; flex-direction: column; background: var(--panel2); border-left: 1px solid var(--line); }
   #chatpanel.hide { display: none; }
+  body.chatopen #stage { margin-right: min(360px, 42vw); }
+  @media (max-width: 560px) { #chatpanel { width: 100%; } body.chatopen #stage { margin-right: 0; } }
   #chathead { display: flex; align-items: center; gap: 10px; padding: 13px 14px; border-bottom: 1px solid var(--line); }
   #chathead .chatico { width: 18px; height: 18px; color: var(--accent); flex: none; }
   .chathtext { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
@@ -1489,12 +1491,13 @@ function onChat(m) {
 function openChat() {
   if (typeof closeAll === 'function') closeAll();
   $('chatpanel').classList.remove('hide');
+  document.body.classList.add('chatopen');
   $('btnChat').classList.add('on');
   setUnread(0);
   $('chatlog').scrollTop = $('chatlog').scrollHeight;
   $('chatinput').focus();
 }
-function closeChat() { $('chatpanel').classList.add('hide'); $('btnChat').classList.remove('on'); }
+function closeChat() { $('chatpanel').classList.add('hide'); document.body.classList.remove('chatopen'); $('btnChat').classList.remove('on'); }
 function toggleChat() { chatOpen() ? closeChat() : openChat(); }
 $('btnChat').addEventListener('click', toggleChat);
 $('chatClose').addEventListener('click', () => { closeChat(); video.focus(); });

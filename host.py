@@ -2643,6 +2643,7 @@ class Host:
                 self.files_dir.mkdir(parents=True, exist_ok=True)
             except OSError:
                 pass
+        self.chat_ui = None                            # the host's browser chat window (--chat-ui)
 
     def broadcast_chat(self, name, text, from_vid, cid="", host=False):
         """Fan a chat line out to every connected viewer (the host is the hub)
@@ -2654,6 +2655,8 @@ class Host:
             if s.connected and not s.closed:
                 s.send(msg)
         log("chat %s: %s" % ("HOST" if host else name, text))
+        if self.chat_ui is not None:
+            self.chat_ui.push(msg)
 
     def start_console_chat(self, loop):
         """When the host runs in a real terminal, let the operator join the chat:
@@ -3062,6 +3065,9 @@ def parse():
                         "in a session shared with people you don't fully trust.")
     p.add_argument("--no-files", action="store_true",
                    help="turn file transfer off entirely (no upload, no download)")
+    p.add_argument("--chat-ui", action="store_true",
+                   help="open a chat app window on THIS computer (a chromeless, app-style "
+                        "window, local only) to read and type session chat")
     if IS_WIN:
         p.add_argument("--background", choices=("start", "stop", "status"),
                        help="run hidden + at login (start), or stop it")
@@ -3138,12 +3144,236 @@ async def watch_stop(stop_evt):
     log("stopping")
 
 
+HOST_CHAT_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RemoteShare - Chat</title>
+<style>
+:root{--bg:#0e1117;--panel:#161a22;--panel2:#1b212c;--line:#2a313f;--txt:#e6e9ef;--muted:#8b93a7;--accent:#4f8cff;--red:#ef4444}
+*{box-sizing:border-box} html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--txt);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:11px;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
+header .ic{width:20px;height:20px;color:var(--accent);flex:none}
+header h1{font-size:15px;margin:0} header .sub{font-size:11px;color:var(--muted)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--red);flex:none;transition:background .2s}
+.dot.on{background:#35c56a}
+#log{flex:1;overflow-y:auto;padding:18px;display:flex;flex-direction:column;gap:13px}
+#log::-webkit-scrollbar{width:9px}#log::-webkit-scrollbar-thumb{background:var(--line);border-radius:5px}
+#empty{margin:auto;text-align:center;color:var(--muted)}#empty .big{font-size:36px;margin-bottom:8px;opacity:.9}
+.m{display:flex;gap:10px;max-width:74%;align-items:flex-end}
+.m.me{align-self:flex-end;flex-direction:row-reverse}
+.av{width:30px;height:30px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;color:#fff;user-select:none}
+.m.me .av{display:none}
+.col{display:flex;flex-direction:column;gap:3px;min-width:0}.m.me .col{align-items:flex-end}
+.meta{font-size:11px;color:var(--muted);display:flex;gap:7px;align-items:center}
+.meta .nm{font-weight:600;color:var(--txt);opacity:.85;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tag{font-size:9px;font-weight:800;letter-spacing:.06em;color:var(--accent);border:1px solid var(--accent);border-radius:5px;padding:1px 5px;text-transform:uppercase}
+.bub{background:var(--panel2);border:1px solid var(--line);border-radius:14px;border-bottom-left-radius:5px;padding:9px 13px;white-space:pre-wrap;word-break:break-word}
+.m.me .bub{background:var(--accent);border-color:var(--accent);color:#fff;border-radius:14px;border-bottom-right-radius:5px}
+footer{border-top:1px solid var(--line);padding:13px 16px;background:var(--panel)}
+form{display:flex;gap:10px;align-items:center;max-width:900px;margin:0 auto}
+#msg{flex:1;min-width:0;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:13px;height:46px;padding:0 16px;font:inherit}
+#msg:focus{outline:none;border-color:var(--accent)}
+.send{flex:none;width:46px;height:46px;border:0;border-radius:13px;background:var(--accent);color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:filter .1s,transform .06s}
+.send:hover{filter:brightness(1.1)}.send:active{transform:scale(.94)}.send svg{width:20px;height:20px}
+</style></head><body>
+<header>
+  <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.5 7.2L4 20l.9-5A8 8 0 1 1 21 12z"/></svg>
+  <div style="flex:1"><h1>Session chat</h1><div class="sub">You're the host - everyone watching sees these messages</div></div>
+  <span class="dot" id="dot" title="link to host"></span>
+</header>
+<div id="log"><div id="empty"><div class="big">&#128172;</div><div>No messages yet</div></div></div>
+<footer><form id="f">
+  <input id="msg" maxlength="2000" placeholder="Message everyone watching..." autocomplete="off">
+  <button class="send" type="submit" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></svg></button>
+</form></footer>
+<script>
+const TOKEN=%TOKEN%, myCid=Math.random().toString(36).slice(2,10);
+const log=document.getElementById('log'),dot=document.getElementById('dot');let ws=null,empty=document.getElementById('empty');
+function color(n){let h=0;for(let i=0;i<n.length;i++)h=(h*31+n.charCodeAt(i))>>>0;return 'hsl('+(h%360)+' 55% 45%)';}
+function time(ts){return (ts?new Date(ts):new Date()).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}
+function add(m){
+  if(empty){empty.remove();empty=null;}
+  const mine=!!m.host&&m.cid===myCid, name=mine?'You':(m.host?'Host':(m.name||'Viewer'));
+  const row=document.createElement('div');row.className='m'+(mine?' me':'');
+  const av=document.createElement('div');av.className='av';av.textContent=m.host?'H':((name.trim()[0]||'?').toUpperCase());av.style.background=m.host?'var(--accent)':color(name);
+  const col=document.createElement('div');col.className='col';
+  const meta=document.createElement('div');meta.className='meta';
+  const nm=document.createElement('span');nm.className='nm';nm.textContent=name;meta.appendChild(nm);
+  if(m.host&&!mine){const t=document.createElement('span');t.className='tag';t.textContent='host';meta.appendChild(t);}
+  const tm=document.createElement('span');tm.textContent=time(m.ts);meta.appendChild(tm);
+  const b=document.createElement('div');b.className='bub';b.textContent=String(m.s||'');
+  col.appendChild(meta);col.appendChild(b);row.appendChild(av);row.appendChild(col);
+  const near=log.scrollHeight-log.scrollTop-log.clientHeight<90;log.appendChild(row);if(near||mine)log.scrollTop=log.scrollHeight;
+}
+function connect(){
+  ws=new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+'/ws?t='+encodeURIComponent(TOKEN));
+  ws.onopen=()=>dot.classList.add('on');
+  ws.onclose=()=>{dot.classList.remove('on');setTimeout(connect,1500);};
+  ws.onmessage=(e)=>{try{add(JSON.parse(e.data));}catch(_){} };
+}
+connect();
+document.getElementById('f').addEventListener('submit',(e)=>{
+  e.preventDefault();const i=document.getElementById('msg'),t=i.value.trim();
+  if(!t||!ws||ws.readyState!==1)return;
+  ws.send(JSON.stringify({s:t,cid:myCid}));i.value='';i.focus();
+});
+</script></body></html>"""
+
+
+class ChatUI:
+    """A small chat page served on 127.0.0.1 (this machine only, token-gated) so
+    the host operator has a real window to read and type session chat -- no GUI
+    toolkit, and it runs inside the host's own asyncio loop."""
+    def __init__(self, host):
+        self.host = host
+        self.token = secrets.token_urlsafe(9)
+        self.runner = None
+        self.url = None
+        self.wss = set()
+        self.history = collections.deque(maxlen=200)
+
+    async def start(self):
+        from aiohttp import web
+        app = web.Application()
+        app.router.add_get("/", self._page)
+        app.router.add_get("/ws", self._ws)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        port = next(iter(site._server.sockets)).getsockname()[1]
+        self.url = "http://127.0.0.1:%d/?t=%s" % (port, self.token)
+        return self.url
+
+    async def stop(self):
+        if self.runner is not None:
+            try:
+                await self.runner.cleanup()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _ok(self, request):
+        return request.query.get("t") == self.token
+
+    async def _page(self, request):
+        from aiohttp import web
+        if not self._ok(request):
+            return web.Response(status=403, text="forbidden")
+        html = HOST_CHAT_HTML.replace("%TOKEN%", json.dumps(self.token))
+        return web.Response(text=html, content_type="text/html")
+
+    async def _ws(self, request):
+        from aiohttp import web
+        if not self._ok(request):
+            return web.Response(status=403, text="forbidden")
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+        self.wss.add(ws)
+        try:
+            for m in list(self.history):
+                await ws.send_json(m)
+            async for msg in ws:
+                if msg.type != web.WSMsgType.TEXT:
+                    continue
+                try:
+                    d = json.loads(msg.data)
+                except ValueError:
+                    continue
+                text = " ".join("".join(c for c in str(d.get("s", "")) if c.isprintable()).split("\n")).strip()[:2000]
+                cid = "".join(c for c in str(d.get("cid", "")) if c.isalnum())[:16]
+                if text:
+                    self.host.broadcast_chat("Host", text, "host", cid, True)
+        finally:
+            self.wss.discard(ws)
+        return ws
+
+    def push(self, msg):
+        self.history.append(msg)
+        for ws in list(self.wss):
+            self.host.spawn(self._safe_send(ws, msg))
+
+    async def _safe_send(self, ws, msg):
+        try:
+            if not ws.closed:
+                await ws.send_json(msg)
+        except Exception:  # noqa: BLE001
+            self.wss.discard(ws)
+
+
+def _find_app_browser():
+    """A Chromium-family browser we can run in --app mode (a chromeless, app-
+    style window). Returns a path, or None."""
+    import shutil
+    cands = []
+    if IS_WIN:
+        bases = [os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+                 os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+                 os.environ.get("LOCALAPPDATA", "")]
+        rels = [r"Microsoft\Edge\Application\msedge.exe",
+                r"Google\Chrome\Application\chrome.exe",
+                r"BraveSoftware\Brave-Browser\Application\brave.exe"]
+        for b in bases:
+            for r in rels:
+                if b and os.path.exists(os.path.join(b, r)):
+                    cands.append(os.path.join(b, r))
+        for n in ("msedge", "chrome", "brave"):
+            w = shutil.which(n)
+            if w:
+                cands.append(w)
+    elif IS_MAC:
+        cands += [p for p in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium") if os.path.exists(p)]
+    else:
+        for n in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"):
+            w = shutil.which(n)
+            if w:
+                cands.append(w)
+    return cands[0] if cands else None
+
+
+def open_app_window(url):
+    """Open `url` as a standalone app-style window (Chromium --app: no tabs, no
+    address bar, its own window). Returns True if it launched one."""
+    exe = _find_app_browser()
+    if not exe:
+        return False
+    prof = CONF_DIR / "chat-window"
+    try:
+        prof.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    try:
+        subprocess.Popen([exe, "--app=" + url, "--window-size=440,680",
+                          "--user-data-dir=" + str(prof), "--no-first-run",
+                          "--no-default-browser-check"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def main_async(args, name, key, host_id):
     host = Host(args, name, key, host_id)
     stop_evt = asyncio.Event()
     if not IS_WIN:       # launchctl unload / kill: shut down cleanly, keys released
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop_evt.set)
     host.start_console_chat(asyncio.get_running_loop())
+    chat_ui = None
+    if getattr(args, "chat_ui", False):
+        chat_ui = ChatUI(host)
+        host.chat_ui = chat_ui
+        try:
+            url = await chat_ui.start()
+            if open_app_window(url):
+                log("chat window opened on this computer")
+            else:
+                log("chat window ready - open it on this computer: %s" % url)
+        except Exception as e:  # noqa: BLE001
+            log("chat window failed to start: %r" % e)
+            chat_ui, host.chat_ui = None, None
     runner = asyncio.ensure_future(host.run())
     stopper = asyncio.ensure_future(watch_stop(stop_evt))
     services = asyncio.ensure_future(host.services())
@@ -3152,6 +3382,8 @@ async def main_async(args, name, key, host_id):
     finally:
         for t in (runner, stopper, services):
             t.cancel()
+        if chat_ui is not None:
+            await chat_ui.stop()
         await host.shutdown()
     if runner.done() and not runner.cancelled() and runner.exception():
         raise runner.exception()
