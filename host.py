@@ -97,9 +97,6 @@ PBKDF2_ITERATIONS = 150000         # must match viewer.html
 PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"   # no 0/o, 1/l/i
 MSS = getattr(mss, "MSS", None) or mss.mss
 
-_chat_exclude_hwnds = []   # HWNDs the capture loop should erase from each frame
-
-
 def log(*a):
     print("[host]", *a, flush=True)
 
@@ -900,47 +897,6 @@ class DxgiScreen:
                 pass
 
 
-def _erase_chat_from_frame(img, geom, sct):
-    """(Windows) Hide the chat window, grab the clean patch via GDI, show it
-    again, and composite the patch into *img* so viewers never see the window.
-    The hide/show lasts only for the small-area GDI grab (~2-5 ms)."""
-    hwnds = _chat_exclude_hwnds
-    if not hwnds or not IS_WIN:
-        return img
-    import ctypes
-    from ctypes import wintypes
-    u32 = ctypes.windll.user32
-    rect = wintypes.RECT()
-    for hwnd in hwnds:
-        if not u32.IsWindowVisible(hwnd):
-            continue
-        u32.GetWindowRect(hwnd, ctypes.byref(rect))
-        # clip to the captured monitor area
-        x1 = max(rect.left, geom["left"]) - geom["left"]
-        y1 = max(rect.top, geom["top"]) - geom["top"]
-        x2 = min(rect.right, geom["left"] + geom["width"]) - geom["left"]
-        y2 = min(rect.bottom, geom["top"] + geom["height"]) - geom["top"]
-        if x2 <= x1 or y2 <= y1:
-            continue
-        pw, ph = x2 - x1, y2 - y1
-        patch_geom = {"left": geom["left"] + x1, "top": geom["top"] + y1,
-                      "width": pw, "height": ph}
-        u32.ShowWindow(hwnd, 0)   # SW_HIDE
-        try:
-            shot = sct.grab(patch_geom)
-            patch = np.frombuffer(shot.raw, np.uint8).reshape(ph, pw, 4)
-            if img.flags.writeable:
-                img[y1:y1+ph, x1:x1+pw] = patch
-            else:
-                img = img.copy()
-                img[y1:y1+ph, x1:x1+pw] = patch
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
-            u32.ShowWindow(hwnd, 5)   # SW_SHOW
-    return img
-
-
 class ScreenTrack(MediaStreamTrack):
     """Captures one monitor on its own thread and always hands the encoder the
     NEWEST frame (no queue, so no added latency). Unchanged frames are skipped
@@ -1064,9 +1020,6 @@ class ScreenTrack(MediaStreamTrack):
                         raw = shot.raw
                         img = np.frombuffer(raw, np.uint8).reshape(shot.height, shot.width, 4)
                         changed, prev = prev is None or raw != prev, raw
-                    if _chat_exclude_hwnds:
-                        img = _erase_chat_from_frame(img, self.geom, sct)
-                        changed = True
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
                         frame, black = self._convert(img)
@@ -3222,24 +3175,12 @@ form{display:flex;gap:10px;align-items:center;max-width:900px;margin:0 auto}
 #msg:focus{outline:none;border-color:var(--accent)}
 .send{flex:none;width:46px;height:46px;border:0;border-radius:13px;background:var(--accent);color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:filter .1s,transform .06s}
 .send:hover{filter:brightness(1.1)}.send:active{transform:scale(.94)}.send svg{width:20px;height:20px}
-.ctrls{display:none;align-items:center;gap:14px;padding:6px 18px;border-bottom:1px solid var(--line);background:var(--panel);font-size:11px;color:var(--muted)}
-.cap-tog{display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none}
-.cap-tog input{accent-color:var(--accent);margin:0;cursor:pointer}
-.keys{margin-left:auto;font-size:10px;opacity:.7}
-.keys kbd{background:var(--panel2);border:1px solid var(--line);border-radius:3px;padding:0 4px;font-family:inherit;font-size:10px}
 </style></head><body>
 <header>
   <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.5 7.2L4 20l.9-5A8 8 0 1 1 21 12z"/></svg>
   <div style="flex:1"><h1>Session chat</h1><div class="sub">You're the host - everyone watching sees these messages</div></div>
   <span class="dot" id="dot" title="link to host"></span>
 </header>
-<div class="ctrls" id="ctrls">
-  <label class="cap-tog" title="Toggle screen-capture exclusion (Ctrl+Shift+F)">
-    <input type="checkbox" id="caphide" checked>
-    <span>Hidden from capture</span>
-  </label>
-  <span class="keys"><kbd>Ctrl+Shift+S</kbd> show/hide &nbsp; <kbd>Ctrl+Shift+F</kbd> capture</span>
-</div>
 <div id="log"><div id="empty"><div class="big">&#128172;</div><div>No messages yet</div></div></div>
 <footer><form id="f">
   <input id="msg" maxlength="2000" placeholder="Message everyone watching..." autocomplete="off">
@@ -3268,15 +3209,9 @@ function connect(){
   ws=new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+'/ws?t='+encodeURIComponent(TOKEN));
   ws.onopen=()=>dot.classList.add('on');
   ws.onclose=()=>{dot.classList.remove('on');setTimeout(connect,1500);};
-  ws.onmessage=(e)=>{try{const d=JSON.parse(e.data);if(d.t==='ctrl'){
-    if(d.supported){document.getElementById('ctrls').style.display='flex';}
-    document.getElementById('caphide').checked=!!d.capture_hidden;
-  }else{add(d);}}catch(_){} };
+  ws.onmessage=(e)=>{try{add(JSON.parse(e.data));}catch(_){} };
 }
 connect();
-document.getElementById('caphide').addEventListener('change',()=>{
-  if(ws&&ws.readyState===1)ws.send(JSON.stringify({t:'capture_toggle'}));
-});
 document.getElementById('f').addEventListener('submit',(e)=>{
   e.preventDefault();const i=document.getElementById('msg'),t=i.value.trim();
   if(!t||!ws||ws.readyState!==1)return;
@@ -3316,14 +3251,9 @@ class ChatUI:
         self.port = None
         self.wss = set()
         self.history = collections.deque(maxlen=200)
-        self.chat_hwnds = []
-        self.capture_hidden = True
-        self.window_visible = True
-        self._loop = None
 
     async def start(self):
         from aiohttp import web
-        self._loop = asyncio.get_running_loop()
         app = web.Application()
         app.router.add_get("/", self._page)
         app.router.add_get("/ws", self._ws)
@@ -3358,7 +3288,7 @@ class ChatUI:
                 return
         except OSError:
             pass
-        if open_app_window(self.url, self):
+        if open_app_window(self.url):
             log("chat window opened on this computer")
         else:
             log("chat window ready - open it on this computer: %s" % self.url)
@@ -3394,17 +3324,12 @@ class ChatUI:
         try:
             for m in list(self.history):
                 await ws.send_json(m)
-            await ws.send_json({"t": "ctrl", "supported": IS_WIN,
-                                "capture_hidden": self.capture_hidden})
             async for msg in ws:
                 if msg.type != web.WSMsgType.TEXT:
                     continue
                 try:
                     d = json.loads(msg.data)
                 except ValueError:
-                    continue
-                if d.get("t") == "capture_toggle":
-                    self.toggle_capture()
                     continue
                 text = " ".join("".join(c for c in str(d.get("s", "")) if c.isprintable()).split("\n")).strip()[:2000]
                 cid = "".join(c for c in str(d.get("cid", "")) if c.isalnum())[:16]
@@ -3413,42 +3338,6 @@ class ChatUI:
         finally:
             self.wss.discard(ws)
         return ws
-
-    # ---- chat window visibility / capture controls --------------------------
-
-    def toggle_window(self):
-        """Toggle chat window show/hide (Windows)."""
-        if not self.chat_hwnds:
-            return
-        import ctypes
-        u32 = ctypes.windll.user32
-        self.window_visible = not self.window_visible
-        cmd = 5 if self.window_visible else 0  # SW_SHOW / SW_HIDE
-        for hwnd in self.chat_hwnds:
-            u32.ShowWindow(hwnd, cmd)
-        if self.window_visible and self.chat_hwnds:
-            u32.SetForegroundWindow(self.chat_hwnds[0])
-
-    def toggle_capture(self):
-        """Toggle WDA_EXCLUDEFROMCAPTURE on the chat window."""
-        self.set_capture_hidden(not self.capture_hidden)
-
-    def set_capture_hidden(self, hidden):
-        """Toggle software-erase of the chat window from captured frames."""
-        global _chat_exclude_hwnds
-        self.capture_hidden = hidden
-        _chat_exclude_hwnds = list(self.chat_hwnds) if hidden else []
-        log("chat window: capture %s" % ("hidden" if hidden else "visible"))
-        self._push_ctrl_state()
-
-    def _push_ctrl_state(self):
-        """Push capture-hidden state to all WebSocket clients."""
-        msg = {"t": "ctrl", "supported": IS_WIN,
-               "capture_hidden": self.capture_hidden}
-        if self._loop:
-            self._loop.call_soon_threadsafe(
-                lambda m=msg: [self.host.spawn(self._safe_send(ws, m))
-                               for ws in list(self.wss)])
 
     def push(self, msg):
         self.history.append(msg)
@@ -3497,77 +3386,22 @@ def _find_app_browser():
     return cands[0] if cands else None
 
 
-CHAT_WINDOW_TITLE = "RemoteShare - Chat"
-
-
-def _find_chat_hwnds():
-    """(Windows) Find chat window HWNDs by title, regardless of which
-    Chromium process actually owns them."""
-    import ctypes
-    from ctypes import wintypes
-    user32 = ctypes.windll.user32
-    found = []
-    buf = ctypes.create_unicode_buffer(256)
-
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def _cb(hwnd, _lp):
-        if user32.IsWindowVisible(hwnd):
-            user32.GetWindowTextW(hwnd, buf, 256)
-            if buf.value == CHAT_WINDOW_TITLE:
-                found.append(hwnd)
-        return True
-
-    user32.EnumWindows(_cb, 0)
-    return found
-
-
-def _apply_chat_window_style(hwnds):
-    """(Windows) Set WS_EX_TOOLWINDOW (no taskbar / Alt+Tab) on *hwnds*."""
-    import ctypes
-    user32 = ctypes.windll.user32
-    GWL_EXSTYLE      = -20
-    WS_EX_TOOLWINDOW = 0x00000080
-    WS_EX_APPWINDOW  = 0x00040000
-    for hwnd in hwnds:
-        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-        user32.ShowWindow(hwnd, 5)  # SW_SHOW — force redraw with new style
-
-
-def _start_chat_hotkeys(chat_ui):
-    """(Windows) Register global hotkeys and run a Win32 message pump.
-    Ctrl+Shift+F9  = toggle chat window show/hide
-    Ctrl+Shift+F10 = toggle capture exclusion"""
-    import ctypes
-    from ctypes import wintypes
-
-    user32 = ctypes.windll.user32
-    MOD = 0x0002 | 0x0004 | 0x4000  # CONTROL | SHIFT | NOREPEAT
-    ID_TOGGLE_WINDOW  = 1
-    ID_TOGGLE_CAPTURE = 2
-
-    if not user32.RegisterHotKey(None, ID_TOGGLE_WINDOW, MOD, 0x53):   # VK_S
-        log("chat hotkey: Ctrl+Shift+S registration failed")
-    if not user32.RegisterHotKey(None, ID_TOGGLE_CAPTURE, MOD, 0x46):  # VK_F
-        log("chat hotkey: Ctrl+Shift+F registration failed")
-    log("chat hotkeys: Ctrl+Shift+S show/hide, Ctrl+Shift+F capture toggle")
-
-    msg = wintypes.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        if msg.message == 0x0312:  # WM_HOTKEY
-            if msg.wParam == ID_TOGGLE_WINDOW:
-                chat_ui.toggle_window()
-            elif msg.wParam == ID_TOGGLE_CAPTURE:
-                chat_ui.toggle_capture()
-
-    user32.UnregisterHotKey(None, ID_TOGGLE_WINDOW)
-    user32.UnregisterHotKey(None, ID_TOGGLE_CAPTURE)
-
-
-def open_app_window(url, chat_ui=None):
-    """Open `url` as a standalone app-style window (Chromium --app: no tabs, no
-    address bar, its own window). Returns True if it launched one."""
+def open_app_window(url):
+    """Open the chat URL in a capture-excluded Qt window (preferred on Windows,
+    uses WDA_EXCLUDEFROMCAPTURE from within the owning process) or as a
+    Chromium --app window (fallback). Returns True if one launched."""
+    if IS_WIN:
+        script = HERE / "chat_window.py"
+        if script.exists():
+            try:
+                import importlib
+                importlib.import_module("PySide6")
+                subprocess.Popen([sys.executable, str(script), url],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log("chat window: Qt (capture-excluded, Ctrl+Shift+S show/hide, Ctrl+Shift+F capture)")
+                return True
+            except ImportError:
+                log("chat window: PySide6 not installed, falling back to browser")
     exe = _find_app_browser()
     if not exe:
         return False
@@ -3581,35 +3415,9 @@ def open_app_window(url, chat_ui=None):
                           "--user-data-dir=" + str(prof), "--no-first-run",
                           "--no-default-browser-check"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if IS_WIN:
-            threading.Thread(target=_apply_chat_hide, args=(chat_ui,),
-                             name="chat-hide", daemon=True).start()
         return True
     except Exception:  # noqa: BLE001
         return False
-
-
-def _apply_chat_hide(chat_ui):
-    """Wait for the Chromium window to appear, apply styles, start hotkeys."""
-    global _chat_exclude_hwnds
-    import time
-    for _ in range(60):
-        time.sleep(0.5)
-        try:
-            hwnds = _find_chat_hwnds()
-            if hwnds:
-                _apply_chat_window_style(hwnds)
-                _chat_exclude_hwnds = list(hwnds)
-                if chat_ui is not None:
-                    chat_ui.chat_hwnds = hwnds
-                    chat_ui._push_ctrl_state()
-                log("chat window: erased from capture, hidden from taskbar (%d hwnd)" % len(hwnds))
-                if chat_ui is not None:
-                    _start_chat_hotkeys(chat_ui)
-                return
-        except Exception:  # noqa: BLE001
-            pass
-    log("chat window: could not find window titled %r" % CHAT_WINDOW_TITLE)
 
 
 async def main_async(args, name, key, host_id):
