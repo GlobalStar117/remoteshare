@@ -938,31 +938,41 @@ def _mask_live_pids():
         return frozenset(_MASK_PROCS)
 
 
-def _private_window_rects():
+def _private_window_rects(pids=None):
     """Screen rectangles (left, top, right, bottom, physical px) of the visible
     top-level windows owned by a private child, for masking. Windows only; []
     elsewhere or when none are open. The host is per-monitor DPI aware (see top
     of file), so GetWindowRect lines up with the captured pixels. GetWindowRect
     includes the invisible resize border, so the mask slightly over-covers the
     window -- which is the safe direction (never leaks an edge)."""
-    pids = _mask_live_pids()
+    if pids is None:
+        pids = _mask_live_pids()
     if not pids or not IS_WIN:
         return []
     import ctypes
     from ctypes import wintypes
     u32 = ctypes.WinDLL("user32", use_last_error=True)
+    # Set argtypes/restypes: without them ctypes assumes 32-bit int args and can
+    # mishandle 64-bit HWND handles.
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = wintypes.BOOL
     rects = []
     proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def cb(hwnd, _lp):
-        if not u32.IsWindowVisible(hwnd):
-            return True
-        wpid = wintypes.DWORD()
-        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-        if wpid.value in pids:
-            r = wintypes.RECT()
-            if u32.GetWindowRect(hwnd, ctypes.byref(r)) and r.right > r.left and r.bottom > r.top:
-                rects.append((r.left, r.top, r.right, r.bottom))
+        if u32.IsWindowVisible(hwnd) and not u32.IsIconic(hwnd):   # skip minimized
+            wpid = wintypes.DWORD()
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value in pids:
+                r = wintypes.RECT()
+                if u32.GetWindowRect(hwnd, ctypes.byref(r)) and r.right > r.left and r.bottom > r.top:
+                    rects.append((r.left, r.top, r.right, r.bottom))
         return True
     try:
         u32.EnumWindows(proto(cb), 0)
@@ -971,18 +981,20 @@ def _private_window_rects():
     return rects
 
 
+_MASK_DIAG = {"state": None}
+
+
 def _apply_mask(img, geom):
     """Black out any private-window rectangles that fall inside this frame.
     `img` is an (h, w, 4) BGRA array of the region `geom` (whose left/top are
     the frame's top-left in screen pixels). Returns `img` unchanged when there
     is nothing to hide, otherwise a masked copy (the captured buffer is often
     read-only, and the original must stay intact for change detection)."""
-    rects = _private_window_rects()
-    if not rects:
-        return img
+    pids = _mask_live_pids()
+    rects = _private_window_rects(pids) if pids else []
     h, w = img.shape[:2]
     left, top = geom["left"], geom["top"]
-    out = None
+    out, applied = None, 0
     for rl, rt, rr, rb in rects:
         x0, y0 = max(0, rl - left), max(0, rt - top)
         x1, y1 = min(w, rr - left), min(h, rb - top)
@@ -990,6 +1002,21 @@ def _apply_mask(img, geom):
             if out is None:
                 out = np.array(img, copy=True)
             out[y0:y1, x0:x1] = 0
+            applied += 1
+    # One log line whenever the picture changes -- enough to explain the host
+    # log without spamming (this runs on every captured frame).
+    state = (bool(pids), len(rects), applied)
+    if state != _MASK_DIAG["state"]:
+        _MASK_DIAG["state"] = state
+        if applied:
+            log("private mask: hiding %d private window(s) from the shared screen" % applied)
+        elif pids and rects:
+            log("private mask: a private window is open but on a screen that "
+                "isn't shared (this capture is %dx%d at %d,%d); nothing to hide here"
+                % (w, h, left, top))
+        elif pids:
+            log("private mask: private browser is running but no window of its "
+                "process is visible on screen yet")
     return out if out is not None else img
 
 
@@ -3514,7 +3541,8 @@ def main():
                                else "GDI" if IS_WIN else "macOS screen capture"))
     print("   audio    : %s" % (args.audio_source if args.audio else "off"))
     print("   control  : %s" % ("VIEW ONLY" if args.view_only else "mouse + keyboard"))
-    print("   private  : %s" % ("%s opens a browser only you see" % _hotkey_label(args.private_hotkey)
+    print("   private  : %s" % ("%s opens a browser only you see (hide: %s)"
+                                % (_hotkey_label(args.private_hotkey), args.private_hide_mode)
                                 if args.private_browser else "off"))
     print("=" * 60, flush=True)
 
