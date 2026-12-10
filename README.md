@@ -275,6 +275,25 @@ in Settings → Network route → *Always TCP*.
 | `--capture` | auto | Windows: `auto` = DXGI with GDI fallback, or `gdi` |
 | `--turn-tcp` | off | reach the TURN server over TCP (if this host's network blocks UDP) |
 | `--log FILE` | — | append output to a file |
+| `--files-dir DIR` | `<Downloads>/RemoteShare` (upload only) | folder shared for file transfer; naming it also lets viewers download from it |
+| `--no-files` | off | turn file transfer off entirely |
+
+## File transfer
+Drag files onto the viewer (or use the **⇅ file** button → *choose files*) to
+send them to the host over a dedicated, back-pressured binary data channel —
+peer-to-peer and end-to-end encrypted like the rest of the session, not through
+the relay's application layer, so it runs at the link's full speed.
+
+- **Upload (viewer → host)** is on by default. Files land in
+  `<Downloads>/RemoteShare` (change it with `--files-dir`). Names are
+  sanitised to that one folder — no path escapes — and a clash is renamed
+  (`report (1).pdf`), never overwritten.
+- **Download (host → viewer)** is **opt-in**: pass `--files-dir DIR` and viewers
+  get a list of the files in that one folder to pull down. Without the flag,
+  nothing on the host can be downloaded.
+- `--no-files` disables both. Transfers show per-file progress and speed and can
+  be cancelled mid-flight; input, video and clipboard are never held up (own
+  channel). Large uploads stream straight to disk on the host.
 
 ## Video pipeline (speed)
 - **Capture (Windows):** DXGI Desktop Duplication, the same method Chrome

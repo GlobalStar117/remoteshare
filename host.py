@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import mimetypes
 import os
 import platform
 import queue
@@ -1586,6 +1587,8 @@ class CursorWatcher:
 
 MAX_CLIP_IMAGE = 30 << 20            # bytes; bigger clipboard images aren't shared
 CLIP_CHUNK = 32 * 1024              # raw bytes per data-channel message (base64 stays < 64 KiB)
+FILE_CHUNK = 64 * 1024              # raw bytes per binary message on the "file" channel
+MAX_UPLOAD = 20 << 30               # 20 GiB: a sanity ceiling on a declared upload size
 
 
 def image_to_bgra(data):
@@ -1954,6 +1957,10 @@ class Session:
         self.clip_on = True
         self.bulk = None                      # data channel for images
         self._incoming = {}                   # image uploads in progress
+        self.file_ch = None                   # data channel for file transfer
+        self._up = None                       # an upload being received, or None
+        self._dl_busy = False                 # one download streamed at a time
+        self._dl_cancel = False               # viewer asked to stop the current download
 
         @self.pc.on("datachannel")
         def on_datachannel(channel):
@@ -1964,6 +1971,14 @@ class Session:
                 def on_bulk_message(message):
                     self.last_seen = time.monotonic()
                     self.on_bulk(message)
+                return
+            if channel.label == "file":       # file transfer: own channel, binary chunks
+                self.file_ch = channel
+
+                @channel.on("message")
+                def on_file_message(message):
+                    self.last_seen = time.monotonic()
+                    self.on_file(message)
                 return
             self.channel = channel
             self.last_seen = time.monotonic()
@@ -2101,6 +2116,191 @@ class Session:
         except Exception as e:  # noqa: BLE001
             self.send({"t": "cliperr", "id": iid, "error": str(e) or e.__class__.__name__})
 
+    # ---- file transfer (both ways), over the dedicated "file" channel ----
+    def _file_send(self, obj):
+        ch = self.file_ch
+        if ch is not None and ch.readyState == "open":
+            try:
+                ch.send(json.dumps(obj))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def on_file(self, msg):
+        """Messages on the file channel: raw bytes = upload data for the upload
+        in progress; a JSON string = a control message."""
+        if isinstance(msg, (bytes, bytearray)):
+            self._up_data(bytes(msg))
+            return
+        try:
+            m = json.loads(msg)
+        except (ValueError, TypeError):
+            return
+        t = m.get("t")
+        if t == "ls":
+            self.send_file_list()
+        elif t == "up":
+            self._up_begin(m)
+        elif t == "up-cancel":
+            self._up_abort("canceled")
+        elif t == "dl":
+            self.host.spawn(self._send_file(m.get("name", "")))
+        elif t == "dl-cancel":
+            self._dl_cancel = True
+
+    def send_file_list(self):
+        d = self.host.files_dir
+        if not self.host.files_download or d is None:
+            self._file_send({"t": "ls", "ok": False, "files": []})
+            return
+        files = []
+        try:
+            for p in sorted(d.iterdir(), key=lambda x: x.name.lower()):
+                try:
+                    if p.is_file() and not p.name.startswith("."):
+                        st = p.stat()
+                        files.append({"name": p.name, "size": st.st_size,
+                                      "mtime": int(st.st_mtime)})
+                except OSError:
+                    continue
+                if len(files) >= 1000:
+                    break
+        except OSError:
+            pass
+        self._file_send({"t": "ls", "ok": True, "dir": str(d), "files": files})
+
+    def _up_begin(self, m):
+        self._up_abort(None)                        # drop any half-finished upload
+        iid = str(m.get("id", ""))[:32]
+        d = self.host.files_dir
+        if d is None:
+            self._file_send({"t": "up-err", "id": iid, "error": "file transfer is off on the host"})
+            return
+        try:
+            size = int(m.get("size", -1))
+        except (TypeError, ValueError):
+            size = -1
+        if not 0 <= size <= MAX_UPLOAD:
+            self._file_send({"t": "up-err", "id": iid, "error": "bad or too-large size"})
+            return
+        name = safe_filename(m.get("name"))
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            final = unique_path(d, name)
+            tmp = final.with_name(final.name + ".part-" + secrets.token_hex(3))
+            fh = open(tmp, "wb")
+        except OSError as e:
+            self._file_send({"t": "up-err", "id": iid,
+                             "error": "can't write on the host (%s)" % (e.strerror or e)})
+            return
+        self._up = {"id": iid, "fh": fh, "tmp": tmp, "final": final, "size": size, "recv": 0}
+        self._file_send({"t": "up-ok", "id": iid, "name": final.name})
+
+    def _up_data(self, data):
+        up = self._up
+        if up is None:
+            return
+        want = up["size"] - up["recv"]
+        if want <= 0:
+            return
+        if len(data) > want:
+            data = data[:want]                      # ignore anything past the declared size
+        try:
+            up["fh"].write(data)
+        except OSError as e:
+            self._file_send({"t": "up-err", "id": up["id"],
+                             "error": "write failed (%s)" % (e.strerror or e)})
+            self._up_abort(None)
+            return
+        up["recv"] += len(data)
+        if up["recv"] >= up["size"]:
+            self._up_finish()
+
+    def _up_finish(self):
+        up, self._up = self._up, None
+        if up is None:
+            return
+        try:
+            up["fh"].close()
+            os.replace(up["tmp"], up["final"])
+        except OSError as e:
+            try:
+                up["tmp"].unlink()
+            except OSError:
+                pass
+            self._file_send({"t": "up-err", "id": up["id"],
+                             "error": "couldn't save (%s)" % (e.strerror or e)})
+            return
+        log("file received: %s (%d bytes) from viewer %s"
+            % (up["final"].name, up["size"], self.vid[:6]))
+        self._file_send({"t": "up-done", "id": up["id"], "name": up["final"].name, "size": up["size"]})
+
+    def _up_abort(self, reason):
+        up, self._up = self._up, None
+        if up is None:
+            return
+        try:
+            up["fh"].close()
+        except OSError:
+            pass
+        try:
+            up["tmp"].unlink()
+        except OSError:
+            pass
+        if reason:
+            self._file_send({"t": "up-err", "id": up["id"], "error": reason})
+
+    async def _send_file(self, name):
+        """Stream a file from the shared folder down to the viewer, with
+        back-pressure so a slow link never balloons the send buffer."""
+        ch = self.file_ch
+        d = self.host.files_dir
+        if ch is None or ch.readyState != "open":
+            return
+        if not self.host.files_download or d is None:
+            self._file_send({"t": "dl-err", "error": "downloads are off on the host"})
+            return
+        if self._dl_busy:
+            self._file_send({"t": "dl-err", "error": "another download is in progress"})
+            return
+        safe = safe_filename(name, "")
+        path = (d / safe) if safe else None
+        try:
+            ok = bool(path) and path.is_file() and path.resolve().parent == d.resolve()
+        except OSError:
+            ok = False
+        if not ok:
+            self._file_send({"t": "dl-err", "name": safe, "error": "no such file"})
+            return
+        self._dl_busy = True
+        self._dl_cancel = False
+        iid = secrets.token_hex(4)
+        loop = asyncio.get_running_loop()
+        try:
+            size = path.stat().st_size
+            self._file_send({"t": "dl-begin", "id": iid, "name": path.name, "size": size,
+                             "mime": mimetypes.guess_type(path.name)[0] or ""})
+            fh = await loop.run_in_executor(None, open, str(path), "rb")
+            try:
+                while not self._dl_cancel:
+                    chunk = await loop.run_in_executor(None, fh.read, FILE_CHUNK)
+                    if not chunk:
+                        break
+                    while ch.readyState == "open" and ch.bufferedAmount > (8 << 20) and not self._dl_cancel:
+                        await asyncio.sleep(0.01)
+                    if ch.readyState != "open" or self._dl_cancel:
+                        return
+                    ch.send(chunk)
+            finally:
+                await loop.run_in_executor(None, fh.close)
+            if ch.readyState == "open" and not self._dl_cancel:
+                self._file_send({"t": "dl-done", "id": iid})
+                log("file sent: %s (%d bytes) to viewer %s" % (path.name, size, self.vid[:6]))
+        except OSError as e:
+            self._file_send({"t": "dl-err", "id": iid,
+                             "error": "read failed (%s)" % (e.strerror or e)})
+        finally:
+            self._dl_busy = False
+
     def send_audio(self):
         """Which sound sources the host has, and which one this viewer hears."""
         src, a = self.host.sources, self.audio
@@ -2147,7 +2347,9 @@ class Session:
                    "monitors": mons, "monitor": v.index if v else 1,
                    "audio": self.host.sources is not None,
                    "clipboard": bool(self.host.clipboard and self.host.clipboard.available),
-                   "encoder": VIDEO["label"]})
+                   "encoder": VIDEO["label"],
+                   "files": self.host.files_dir is not None,
+                   "filesDownload": self.host.files_download})
 
     def send_status(self, locked):
         """Tell the viewer why the picture may be black or frozen."""
@@ -2232,6 +2434,7 @@ class Session:
         if self.closed:
             return
         self.closed = True
+        self._up_abort(None)
         self.release()
         for track in (self.video, self.audio):
             if track is not None:
@@ -2302,6 +2505,40 @@ def prefer_tcp_turn(servers):
     return out
 
 
+def default_files_dir():
+    """Where uploads land by default: a RemoteShare folder in the user's
+    Downloads (or the home folder if there is no Downloads)."""
+    home = Path.home()
+    dl = home / "Downloads"
+    return (dl if dl.is_dir() else home) / "RemoteShare"
+
+
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9 ._()\[\]{}+#@&,'-]")
+
+
+def safe_filename(name, fallback="file.bin"):
+    """A viewer-supplied name reduced to one safe file name: basename only, no
+    path separators, no '..', control characters stripped. Never empty or all
+    dots, so it can never point outside the shared folder."""
+    name = str(name or "").replace("\\", "/").split("/")[-1]
+    name = _SAFE_NAME.sub("_", name).strip().strip(".")
+    return name[:180] or fallback
+
+
+def unique_path(folder, name):
+    """A path in `folder` for `name` that won't clobber an existing file:
+    'report.pdf' -> 'report (1).pdf' -> 'report (2).pdf' ..."""
+    p = folder / name
+    if not p.exists():
+        return p
+    stem, ext = p.stem, p.suffix
+    for i in range(1, 10000):
+        q = folder / ("%s (%d)%s" % (stem, i, ext))
+        if not q.exists():
+            return q
+    return folder / ("%s-%s%s" % (stem, secrets.token_hex(4), ext))
+
+
 class Host:
     def __init__(self, args, name, key, host_id):
         self.args, self.name, self.key, self.host_id = args, name, key, host_id
@@ -2317,6 +2554,11 @@ class Host:
         self.clipboard = Clipboard() if args.clipboard and not args.view_only else None
         self._clip_busy = False
         self.awake = KeepAwake()
+        # File transfer. Uploads land in files_dir (default <Downloads>/RemoteShare);
+        # listing/downloading the folder is opt-in -- only when --files-dir is named.
+        self.files_dir = None if args.no_files else (
+            Path(args.files_dir).expanduser() if args.files_dir else default_files_dir())
+        self.files_download = bool(self.files_dir and args.files_dir)
 
     def on_viewer_arrived(self, session):
         self.awake.set(True)
@@ -2691,6 +2933,13 @@ def parse():
                         "hosts' DTLS ClientHello is silently rejected by the browser, which "
                         "leaves viewers stuck on 'Connecting' with ICE already connected")
     p.add_argument("--log", default=None, help="append output to this file")
+    p.add_argument("--files-dir", default=None,
+                   help="folder shared for file transfer. Viewers can upload files into "
+                        "it and -- because you named it -- download files from it. Without "
+                        "this flag, uploads still work (to <Downloads>/RemoteShare) but "
+                        "nothing on the host can be downloaded.")
+    p.add_argument("--no-files", action="store_true",
+                   help="turn file transfer off entirely (no upload, no download)")
     if IS_WIN:
         p.add_argument("--background", choices=("start", "stop", "status"),
                        help="run hidden + at login (start), or stop it")
@@ -2887,6 +3136,12 @@ def main():
                                else "GDI" if IS_WIN else "macOS screen capture"))
     print("   audio    : %s" % (args.audio_source if args.audio else "off"))
     print("   control  : %s" % ("VIEW ONLY" if args.view_only else "mouse + keyboard"))
+    if args.no_files:
+        files_banner = "off"
+    else:
+        _fd = Path(args.files_dir).expanduser() if args.files_dir else default_files_dir()
+        files_banner = "%s  (%s)" % (_fd, "upload + download" if args.files_dir else "upload only")
+    print("   files    : %s" % files_banner)
     print("=" * 60, flush=True)
 
     try:

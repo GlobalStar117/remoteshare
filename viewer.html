@@ -143,6 +143,42 @@
   .setrow small { display: block; color: var(--muted); }
   .selrow { align-items: center; justify-content: space-between; cursor: default; }
   .selrow select { background: var(--key); color: var(--txt); border: 1px solid var(--line); border-radius: 7px; height: 28px; padding: 0 6px; max-width: 190px; }
+  /* ---- file transfer ---- */
+  #btnFiles { position: relative; }
+  #fileBadge { position: absolute; top: 1px; right: 1px; min-width: 15px; height: 15px; padding: 0 4px; box-sizing: border-box;
+               background: var(--accent); color: #fff; border-radius: 8px; font-size: 10px; line-height: 15px; text-align: center; font-weight: 700; }
+  #fileBadge.hide { display: none; }
+  #popFiles { width: min(360px, calc(100vw - 16px)); }
+  #fileDrop { border: 1.5px dashed var(--line); border-radius: 10px; padding: 12px; text-align: center; }
+  #fileDrop b { display: block; font-size: 13px; margin-bottom: 2px; }
+  #fileDrop small { color: var(--muted); font-size: 11px; }
+  #fileXfers:not(:empty) { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .xfer { background: var(--key); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; font-size: 12px; }
+  .xfer .xrow { display: flex; align-items: baseline; gap: 6px; }
+  .xfer .xname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .xfer .xpct { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .xfer .xcancel { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 13px; padding: 0 2px; }
+  .xfer .xcancel:hover { color: var(--red); }
+  .xbar { height: 4px; border-radius: 3px; background: var(--line); margin-top: 6px; overflow: hidden; }
+  .xbar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .12s linear; }
+  .xfer.done .xbar > i { background: #35c56a; }
+  .xfer.err { border-color: var(--red); }
+  .xfer.err .xbar > i { background: var(--red); }
+  .xfer .xsub { color: var(--muted); font-size: 10px; margin-top: 3px; }
+  .filehdr { display: flex; align-items: baseline; justify-content: space-between; margin: 12px 4px 6px; font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+  #fileList { display: flex; flex-direction: column; gap: 4px; max-height: 40vh; overflow-y: auto; }
+  .frow { display: flex; align-items: center; gap: 8px; background: var(--key); border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; font-size: 12px; }
+  .frow .fn { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .frow .fsz { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .frow button { background: none; border: 0; color: var(--accent); cursor: pointer; font-size: 12px; padding: 2px 4px; }
+  .frow button:hover { text-decoration: underline; }
+  #dropmask { position: absolute; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center;
+              background: rgba(10,12,18,.72); backdrop-filter: blur(3px); pointer-events: none; }
+  #dropmask.hide { display: none; }
+  #dropmask .dropcard { display: flex; flex-direction: column; align-items: center; gap: 10px; color: var(--txt);
+              border: 2px dashed var(--accent); border-radius: 16px; padding: 28px 40px; background: var(--panel2); }
+  #dropmask .dropcard svg { width: 42px; height: 42px; color: var(--accent); }
+  #dropmask .dropcard b { font-size: 15px; }
   #banner { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); width: min(620px, calc(100% - 20px));
             background: rgba(214,165,33,.14); border: 1px solid rgba(214,165,33,.55); color: #f3dfa6; border-radius: 10px;
             padding: 9px 12px; z-index: 8; pointer-events: none; text-align: center; backdrop-filter: blur(6px); }
@@ -230,6 +266,10 @@
       <button class="btn nofocus" id="btnRec" title="Record / screenshot">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/></svg>
       </button>
+      <button class="btn nofocus hide" id="btnFiles" title="Send / receive files">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 15V4M8 4 5 7M8 4l3 3M16 9v11M16 20l-3-3M16 20l3-3"/></svg>
+        <span id="fileBadge" class="hide"></span>
+      </button>
       <button class="btn nofocus" id="btnStats" title="Connection stats">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
       </button>
@@ -244,6 +284,12 @@
     <div id="rc"></div>
     <div id="banner" class="hide"></div>
     <div id="toast" class="hide"></div>
+    <div id="dropmask" class="hide">
+      <div class="dropcard">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M12 4 8 8M12 4l4 4M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+        <b>Drop to send to the host</b>
+      </div>
+    </div>
     <div id="imgclip" class="hide">
       <img id="imgclipImg" alt="Image copied on the host">
       <div class="imgclip-side">
@@ -349,6 +395,21 @@
     <button class="linkbtn" id="btnForget">Forget saved password for this host</button>
     <button class="linkbtn" id="btnSwitch">Switch host…</button>
     <button class="linkbtn" id="btnRelay">Change relay…</button>
+  </div>
+
+  <div class="pop" id="popFiles">
+    <h3>File transfer</h3>
+    <div id="fileDrop">
+      <input type="file" id="fileInput" multiple hidden>
+      <b>Send files to the host</b>
+      <small>Drag files onto the screen, or <button class="linkish nofocus" id="filePick">choose files</button>. They save on the host.</small>
+    </div>
+    <div id="fileXfers"></div>
+    <div id="fileDlWrap" class="hide">
+      <div class="filehdr"><span>Download from the host</span><button class="linkish nofocus" id="fileRefresh">Refresh</button></div>
+      <div id="fileList"></div>
+      <div id="fileListMsg" class="hint"></div>
+    </div>
   </div>
 
   <div id="osk"></div>
@@ -702,6 +763,8 @@ function teardown() {
   releaseAll(false);
   if (dc) { try { dc.close(); } catch (e) {} }
   if (bulk) { try { bulk.close(); } catch (e) {} bulk = null; }
+  if (filech) { try { filech.close(); } catch (e) {} filech = null; }
+  resetTransfers();
   incomingImages.clear();
   if (pc) { try { pc.close(); } catch (e) {} }
   pc = dc = null; offerAuth = null;
@@ -724,6 +787,9 @@ async function connect() {
     const ch = dc = p.createDataChannel('control', { ordered: true });
     const bk = bulk = p.createDataChannel('bulk', { ordered: true });   // images: never delay input
     bk.onmessage = (ev) => { if (my === gen) onBulk(ev.data); };
+    const fk = filech = p.createDataChannel('file', { ordered: true });  // file transfer (own channel)
+    fk.binaryType = 'arraybuffer';
+    fk.onmessage = (ev) => { if (my === gen) onFile(ev.data); };
     ch.onopen = () => { if (my === gen) setControlUI(); };
     ch.onclose = () => { if (my === gen && phase === 'connected') retry('The host ended the session.'); };
     ch.onmessage = (ev) => { if (my === gen) onHostMessage(ev.data); };
@@ -1042,6 +1108,218 @@ $('imgclipSave').addEventListener('click', async () => {
   toast('Image saved to Downloads');
 });
 $('imgclipClose').addEventListener('click', () => $('imgclip').classList.add('hide'));
+
+/* ---------------- file transfer (own "file" channel, binary chunks) ---------------- */
+let filech = null;
+const FILE_CHUNK = 64 * 1024;             // raw bytes per binary message (matches host.py)
+const FILE_HIGH = 8 * 1024 * 1024;        // keep up to ~8 MB in flight, then wait
+const filePending = new Map();            // transfer id -> resolver for the host's reply
+const upQueue = [];                       // files waiting to upload (sent one at a time)
+const dlQueue = [];                       // download requests waiting (one at a time)
+let upRunning = false, dlRunning = false, dl = null;   // dl = the download in progress
+
+function fileReady() { return filech && filech.readyState === 'open' && phase === 'connected'; }
+function rid() { return Math.random().toString(36).slice(2, 10); }
+function delay(ms, val) { return new Promise(r => setTimeout(() => r(val), ms)); }
+function fileReply(id) { return new Promise(res => filePending.set(id, res)); }
+function settle(id, r) { const cb = filePending.get(id); if (cb) { filePending.delete(id); cb(r); } }
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  const u = ['KB', 'MB', 'GB', 'TB']; let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return n.toFixed(n < 10 ? 1 : 0) + ' ' + u[i];
+}
+function fmtSpeed(bps) { return fmtBytes(bps) + '/s'; }
+
+function updateFilesUI() {
+  const on = !!(hostInfo && hostInfo.files);
+  $('btnFiles').classList.toggle('hide', !(on && phase === 'connected'));
+  $('fileDlWrap').classList.toggle('hide', !(hostInfo && hostInfo.filesDownload));
+}
+function activeCount() { return $('fileXfers').querySelectorAll('.xfer:not(.done):not(.err)').length; }
+function updateBadge() {
+  const n = activeCount(), b = $('fileBadge');
+  if (n > 0) { b.textContent = n; b.classList.remove('hide'); } else b.classList.add('hide');
+}
+function openFiles() { if (!$('popFiles').classList.contains('show')) togglePop('popFiles'); onFilesOpen(); }
+function onFilesOpen() { if (hostInfo && hostInfo.filesDownload && fileReady()) { try { filech.send(JSON.stringify({ t: 'ls' })); } catch (e) {} } }
+
+function addXfer(arrow, name, total) {
+  const el = document.createElement('div'); el.className = 'xfer';
+  const row = document.createElement('div'); row.className = 'xrow';
+  const nm = document.createElement('span'); nm.className = 'xname'; nm.textContent = arrow + ' ' + name; nm.title = name;
+  const pct = document.createElement('span'); pct.className = 'xpct'; pct.textContent = total ? '0%' : '';
+  const x = document.createElement('button'); x.className = 'xcancel nofocus'; x.textContent = '✕'; x.title = 'Cancel';
+  row.append(nm, pct, x);
+  const bar = document.createElement('div'); bar.className = 'xbar'; const fill = document.createElement('i'); bar.appendChild(fill);
+  const sub = document.createElement('div'); sub.className = 'xsub'; sub.textContent = total ? fmtBytes(total) : '';
+  el.append(row, bar, sub); $('fileXfers').prepend(el);
+  let tot = total;
+  const H = {
+    onCancel: null,
+    rename(t) { nm.textContent = t; },
+    setTotal(t) { tot = t; if (!sub.textContent) sub.textContent = fmtBytes(t); },
+    progress(done, t, bps) {
+      if (t) tot = t;
+      const p = tot ? Math.min(100, Math.round(done / tot * 100)) : 0;
+      pct.textContent = tot ? p + '%' : fmtBytes(done);
+      fill.style.width = (tot ? p : (done ? 100 : 0)) + '%';
+      sub.textContent = fmtBytes(done) + (tot ? ' / ' + fmtBytes(tot) : '') + (bps > 0 ? '  ·  ' + fmtSpeed(bps) : '');
+    },
+    finish(msg) { el.classList.remove('err'); el.classList.add('done'); fill.style.width = '100%'; pct.textContent = '✓'; sub.textContent = msg; x.title = 'Dismiss'; setTimeout(() => { el.remove(); updateBadge(); }, 8000); updateBadge(); },
+    fail(msg) { el.classList.add('err'); pct.textContent = '✕'; sub.textContent = msg; x.title = 'Dismiss'; updateBadge(); }
+  };
+  x.addEventListener('click', () => {
+    if (el.classList.contains('done') || el.classList.contains('err')) { el.remove(); updateBadge(); return; }
+    if (H.onCancel) H.onCancel();
+  });
+  updateBadge();
+  return H;
+}
+
+/* ---- upload: viewer -> host ---- */
+function queueUploads(files) {
+  if (!fileReady()) { toast('Connect first to send files.'); return; }
+  for (const f of files) upQueue.push(f);
+  openFiles();
+  runUploads();
+}
+async function runUploads() {
+  if (upRunning) return; upRunning = true;
+  while (upQueue.length) await sendOneFile(upQueue.shift());
+  upRunning = false;
+}
+async function sendOneFile(file) {
+  if (!fileReady()) return;
+  const id = rid(), h = addXfer('↑', file.name, file.size);
+  let aborted = null;
+  h.onCancel = () => { aborted = aborted || 'Canceled'; try { filech.send(JSON.stringify({ t: 'up-cancel', id })); } catch (e) {} };
+  const beginP = fileReply(id);
+  try { filech.send(JSON.stringify({ t: 'up', id, name: file.name, size: file.size, mime: file.type || '' })); }
+  catch (e) { h.fail('send failed'); return; }
+  const begin = await Promise.race([beginP, delay(10000, { ok: false, error: 'the host did not answer' })]);
+  filePending.delete(id);
+  if (!begin.ok) { h.fail(begin.error || 'the host refused'); return; }
+  if (begin.name && begin.name !== file.name) h.rename('↑ ' + begin.name);
+  const doneP = fileReply(id);
+  let off = 0, t0 = performance.now(), lastT = t0, lastOff = 0;
+  while (off < file.size) {
+    if (aborted) break;
+    if (!fileReady()) { aborted = 'connection dropped'; break; }
+    if (filech.bufferedAmount > FILE_HIGH) { await sleep(8); continue; }
+    const end = Math.min(off + FILE_CHUNK, file.size);
+    let buf;
+    try { buf = await file.slice(off, end).arrayBuffer(); } catch (e) { aborted = 'could not read the file'; break; }
+    if (aborted || !fileReady()) { aborted = aborted || 'connection dropped'; break; }
+    try { filech.send(buf); } catch (e) { aborted = 'send failed'; break; }
+    off = end;
+    const now = performance.now();
+    if (now - lastT > 150 || off >= file.size) { h.progress(off, file.size, (off - lastOff) / ((now - lastT) / 1000)); lastT = now; lastOff = off; }
+  }
+  if (aborted) { settle(id, { ok: false }); filePending.delete(id); h.fail(aborted); return; }
+  h.progress(file.size, file.size, 0);
+  const r = await Promise.race([doneP, delay(25000, { ok: false, error: 'no confirmation from the host' })]);
+  filePending.delete(id);
+  if (r.ok) h.finish('Saved on the host'); else h.fail(r.error || 'failed on the host');
+}
+
+/* ---- download: host -> viewer ---- */
+function queueDownload(name, size) {
+  if (!fileReady()) { toast('Connect first.'); return; }
+  dlQueue.push({ name, size });
+  openFiles();
+  runDownloads();
+}
+async function runDownloads() {
+  if (dlRunning) return; dlRunning = true;
+  while (dlQueue.length) await doDownload(dlQueue.shift());
+  dlRunning = false;
+}
+function doDownload(req) {
+  return new Promise(resolve => {
+    const h = addXfer('↓', req.name, req.size || 0);
+    const now = performance.now();
+    dl = { name: req.name, h, chunks: [], got: 0, size: req.size || 0, mime: '', lastT: now, lastB: 0, done: false, resolve };
+    h.onCancel = () => { try { filech.send(JSON.stringify({ t: 'dl-cancel' })); } catch (e) {} finishDl({ ok: false, error: 'Canceled' }); };
+    try { filech.send(JSON.stringify({ t: 'dl', name: req.name })); }
+    catch (e) { finishDl({ ok: false, error: 'send failed' }); return; }
+    setTimeout(() => { if (dl && !dl.done && dl.got === 0) finishDl({ ok: false, error: 'the host did not answer' }); }, 12000);
+  });
+}
+function finishDl(r) {
+  if (!dl || dl.done) return;
+  dl.done = true; const d = dl; dl = null;
+  if (r.ok) {
+    try { saveBlob(new Blob(d.chunks, { type: d.mime || 'application/octet-stream' }), d.name); d.h.finish('Saved to Downloads'); }
+    catch (e) { d.h.fail('could not save'); }
+  } else d.h.fail(r.error || 'failed');
+  d.chunks = null; d.resolve();
+}
+
+function onFile(data) {
+  if (typeof data !== 'string') {                 // binary = a chunk of the current download
+    if (dl && !dl.done) {
+      dl.chunks.push(new Uint8Array(data)); dl.got += data.byteLength;
+      const now = performance.now();
+      if (now - dl.lastT > 150) { dl.h.progress(dl.got, dl.size, (dl.got - dl.lastB) / ((now - dl.lastT) / 1000)); dl.lastT = now; dl.lastB = dl.got; }
+    }
+    return;
+  }
+  let m; try { m = JSON.parse(data); } catch (e) { return; }
+  switch (m.t) {
+    case 'ls': onFileList(m); break;
+    case 'up-ok': settle(m.id, { ok: true, name: m.name }); break;
+    case 'up-done': settle(m.id, { ok: true }); break;
+    case 'up-err': settle(m.id, { ok: false, error: m.error }); break;
+    case 'dl-begin': if (dl && !dl.done) { dl.size = m.size || 0; dl.mime = m.mime || ''; if (m.name) dl.name = m.name; dl.h.rename('↓ ' + dl.name); dl.h.setTotal(dl.size); } break;
+    case 'dl-done': if (dl && !dl.done) dl.h.progress(dl.size || dl.got, dl.size || dl.got, 0); finishDl({ ok: true }); break;
+    case 'dl-err': finishDl({ ok: false, error: m.error }); break;
+  }
+}
+function onFileList(m) {
+  if (!m.ok) { $('fileDlWrap').classList.add('hide'); return; }
+  $('fileDlWrap').classList.remove('hide');
+  const list = $('fileList'); list.textContent = '';
+  const files = Array.isArray(m.files) ? m.files : [];
+  $('fileListMsg').textContent = files.length ? '' : 'No files in the host folder yet.';
+  for (const f of files) {
+    const row = document.createElement('div'); row.className = 'frow';
+    const fn = document.createElement('span'); fn.className = 'fn'; fn.textContent = f.name; fn.title = f.name;
+    const sz = document.createElement('span'); sz.className = 'fsz'; sz.textContent = fmtBytes(f.size);
+    const b = document.createElement('button'); b.className = 'nofocus'; b.textContent = 'Download';
+    b.addEventListener('click', () => queueDownload(f.name, f.size));
+    row.append(fn, sz, b); list.appendChild(row);
+  }
+}
+function resetTransfers() {
+  upQueue.length = 0; dlQueue.length = 0;
+  filePending.forEach(cb => { try { cb({ ok: false, error: 'disconnected' }); } catch (e) {} });
+  filePending.clear();
+  if (dl && !dl.done) { dl.done = true; try { dl.h.fail('Disconnected'); } catch (e) {} dl = null; }
+  updateBadge();
+}
+
+$('btnFiles').addEventListener('click', () => { if (togglePop('popFiles')) onFilesOpen(); });
+$('filePick').addEventListener('click', () => $('fileInput').click());
+$('fileInput').addEventListener('change', (e) => { if (e.target.files && e.target.files.length) queueUploads(e.target.files); e.target.value = ''; });
+$('fileRefresh').addEventListener('click', onFilesOpen);
+(function fileDnD() {
+  let depth = 0;
+  const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') !== -1;
+  const show = (on) => $('dropmask').classList.toggle('hide', !on);
+  // Always preventDefault for a file drag so the browser never navigates to the
+  // dropped file; only show the overlay / accept it when we can actually send.
+  window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth++; if (fileReady()) show(true); });
+  window.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = fileReady() ? 'copy' : 'none'; });
+  window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; if (depth > 0 && --depth === 0) show(false); });
+  window.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); depth = 0; show(false);
+    if (!fileReady()) { toast('Connect first to send files.'); return; }
+    if (e.dataTransfer.files && e.dataTransfer.files.length) queueUploads(e.dataTransfer.files);
+  });
+})();
 
 /* ---------------- control channel ---------------- */
 function canControl() { return phase === 'connected' && dc && dc.readyState === 'open' && !(hostInfo && hostInfo.viewOnly); }
@@ -1367,6 +1645,7 @@ function setControlUI() {
     video.style.cursor = remoteCursor.plain;
     if (remoteCursor.hidpi) video.style.cursor = remoteCursor.hidpi;   // ignored where unsupported
   }
+  updateFilesUI();
   renderBanner();
 }
 let remoteCursor = null;
@@ -1641,7 +1920,7 @@ $('sendText').addEventListener('click', () => {
 });
 
 /* ---------------- toolbar ---------------- */
-const pops = { popHot: 'btnHot', popType: 'btnType', popSet: 'btnSet', popAudio: 'btnAudio', popRec: 'btnRec' };
+const pops = { popHot: 'btnHot', popType: 'btnType', popSet: 'btnSet', popAudio: 'btnAudio', popRec: 'btnRec', popFiles: 'btnFiles' };
 function anyPopOpen() { return Object.keys(pops).some(p => $(p).classList.contains('show')); }
 function closeAll() { Object.entries(pops).forEach(([p, b]) => { $(p).classList.remove('show'); $(b).classList.remove('on'); }); }
 function togglePop(pop) {
