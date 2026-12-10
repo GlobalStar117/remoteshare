@@ -3386,37 +3386,40 @@ def _find_app_browser():
     return cands[0] if cands else None
 
 
-def open_app_window(url):
-    """Open the chat URL in a capture-excluded Qt window (preferred on Windows,
-    uses WDA_EXCLUDEFROMCAPTURE from within the owning process) or as a
-    Chromium --app window (fallback). Returns True if one launched."""
-    if IS_WIN:
-        script = HERE / "chat_window.py"
-        if script.exists():
-            try:
-                import importlib
-                importlib.import_module("PySide6")
-                subprocess.Popen([sys.executable, str(script), url],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                log("chat window: Qt (capture-excluded, Ctrl+Shift+S show/hide, Ctrl+Shift+F capture)")
-                return True
-            except ImportError:
-                log("chat window: PySide6 not installed, falling back to browser")
-    exe = _find_app_browser()
-    if not exe:
-        return False
-    prof = CONF_DIR / "chat-window"
+def _ensure_pyside6():
+    """Install PySide6 if it isn't available yet."""
     try:
-        prof.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    try:
-        subprocess.Popen([exe, "--app=" + url, "--window-size=440,680",
-                          "--user-data-dir=" + str(prof), "--no-first-run",
-                          "--no-default-browser-check"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import PySide6.QtWebEngineWidgets  # noqa: F401
         return True
-    except Exception:  # noqa: BLE001
+    except ImportError:
+        pass
+    log("PySide6 not found — installing (first run, may take a moment)...")
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install",
+                               "--quiet", "PySide6"])
+        log("PySide6 installed")
+        return True
+    except Exception as e:  # noqa: BLE001
+        log("PySide6 install failed: %s" % e)
+        return False
+
+
+def open_app_window(url):
+    """Open the chat URL in a capture-excluded Qt window
+    (WDA_EXCLUDEFROMCAPTURE, no taskbar icon, global hotkeys).
+    Auto-installs PySide6 on first run. Returns True if launched."""
+    script = HERE / "chat_window.py"
+    if not script.exists():
+        log("chat window: %s not found" % script)
+        return False
+    if not _ensure_pyside6():
+        return False
+    try:
+        subprocess.Popen([sys.executable, str(script), url])
+        log("chat window: Qt (capture-excluded, Ctrl+Shift+S show/hide, Ctrl+Shift+F capture)")
+        return True
+    except Exception as e:  # noqa: BLE001
+        log("chat window failed: %s" % e)
         return False
 
 

@@ -161,6 +161,12 @@ def main():
     if not window.protect():
         print("[chat] WDA_EXCLUDEFROMCAPTURE failed — window may be visible in capture")
 
+    hk = HotkeyFilter({
+        ID_SHOW_HIDE: window.toggle_visibility,
+        ID_CAPTURE: window.toggle_capture,
+    })
+    app.installNativeEventFilter(hk)
+
     mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
     ok1 = user32.RegisterHotKey(None, ID_SHOW_HIDE, mods, ord("S"))
     ok2 = user32.RegisterHotKey(None, ID_CAPTURE, mods, ord("F"))
@@ -173,12 +179,6 @@ def main():
         print("[chat] hotkey Ctrl+Shift+S registration failed")
     if not ok2:
         print("[chat] hotkey Ctrl+Shift+F registration failed")
-
-    hk = HotkeyFilter({
-        ID_SHOW_HIDE: window.toggle_visibility,
-        ID_CAPTURE: window.toggle_capture,
-    })
-    app.installNativeEventFilter(hk)
 
     view.load(QUrl(url))
     return app.exec()
