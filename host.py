@@ -669,22 +669,8 @@ class FastH264Encoder(H264Encoder):
         self.ctx, self.made, self.rate = None, 0.0, 0
         self.sps = self.pps = None
 
-    _frame_count = 0
-
-    def encode(self, frame, force_keyframe=False):
-        try:
-            result = ENCODE_POOL.submit(H264Encoder.encode, self, frame, force_keyframe).result()
-        except Exception as e:
-            import traceback
-            log("video encode FAILED: %s\n%s" % (e, traceback.format_exc()))
-            raise
-        FastH264Encoder._frame_count += 1
-        n = FastH264Encoder._frame_count
-        payloads = result[0] if isinstance(result, tuple) else result
-        if n <= 3 or (n <= 30 and n % 10 == 0) or n % 300 == 0:
-            log("video encode #%d: %d payloads, %dx%d" % (
-                n, len(payloads), frame.width, frame.height))
-        return result
+    def encode(self, frame, force_keyframe=False, **kwargs):
+        return ENCODE_POOL.submit(H264Encoder.encode, self, frame, force_keyframe, **kwargs).result()
 
     def _open(self, w, h):
         import av
@@ -793,18 +779,9 @@ def install_video_encoder():
     original = sender_mod.get_encoder
 
     def get_encoder(codec):
-        log("get_encoder called: codec=%s mimeType=%s" % (codec, getattr(codec, 'mimeType', '?')))
-        try:
-            if VIDEO["codec"] == "h264" and codec.mimeType.lower() == "video/h264":
-                enc = FastH264Encoder()
-                log("get_encoder: returning FastH264Encoder")
-                return enc
-            enc = original(codec)
-            log("get_encoder: returning original encoder %s" % type(enc).__name__)
-            return enc
-        except Exception as e:
-            log("get_encoder FAILED: %s" % e)
-            raise
+        if VIDEO["codec"] == "h264" and codec.mimeType.lower() == "video/h264":
+            return FastH264Encoder()
+        return original(codec)
     sender_mod.get_encoder = get_encoder
 
 
@@ -1105,8 +1082,6 @@ class ScreenTrack(MediaStreamTrack):
             if sct is not None:
                 sct.close()
 
-    _recv_count = 0
-
     async def recv(self):
         if self.readyState != "live":
             raise MediaStreamError
@@ -1123,11 +1098,6 @@ class ScreenTrack(MediaStreamTrack):
         frame.pts = int((time.monotonic() - self._t0) * VIDEO_CLOCK_RATE)
         frame.time_base = VIDEO_TIME_BASE
         frame.pict_type = PictureType.NONE   # a forced keyframe must not stick to a re-sent frame
-        ScreenTrack._recv_count += 1
-        n = ScreenTrack._recv_count
-        if n <= 3 or (n <= 30 and n % 10 == 0):
-            log("video recv #%d: %dx%d %s pts=%d" % (
-                n, frame.width, frame.height, frame.format.name, frame.pts))
         return frame
 
     def stop(self):
@@ -3521,13 +3491,6 @@ def main():
             lg.setLevel(logging.DEBUG)
             lg.addHandler(h)
         log("WebRTC debug logging ON (aiortc + aioice)")
-
-    # Always show aiortc WARNINGs (the sender logs exceptions there)
-    import logging as _logging
-    _wh = _logging.StreamHandler(sys.stdout)
-    _wh.setFormatter(_logging.Formatter("[wrtc-WARN] %(name)s: %(message)s"))
-    _wh.setLevel(_logging.WARNING)
-    _logging.getLogger("aiortc").addHandler(_wh)
 
     _patch_aioice_turn()
 
