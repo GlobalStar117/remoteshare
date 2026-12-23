@@ -793,9 +793,18 @@ def install_video_encoder():
     original = sender_mod.get_encoder
 
     def get_encoder(codec):
-        if VIDEO["codec"] == "h264" and codec.mimeType.lower() == "video/h264":
-            return FastH264Encoder()
-        return original(codec)
+        log("get_encoder called: codec=%s mimeType=%s" % (codec, getattr(codec, 'mimeType', '?')))
+        try:
+            if VIDEO["codec"] == "h264" and codec.mimeType.lower() == "video/h264":
+                enc = FastH264Encoder()
+                log("get_encoder: returning FastH264Encoder")
+                return enc
+            enc = original(codec)
+            log("get_encoder: returning original encoder %s" % type(enc).__name__)
+            return enc
+        except Exception as e:
+            log("get_encoder FAILED: %s" % e)
+            raise
     sender_mod.get_encoder = get_encoder
 
 
@@ -3512,6 +3521,13 @@ def main():
             lg.setLevel(logging.DEBUG)
             lg.addHandler(h)
         log("WebRTC debug logging ON (aiortc + aioice)")
+
+    # Always show aiortc WARNINGs (the sender logs exceptions there)
+    import logging as _logging
+    _wh = _logging.StreamHandler(sys.stdout)
+    _wh.setFormatter(_logging.Formatter("[wrtc-WARN] %(name)s: %(message)s"))
+    _wh.setLevel(_logging.WARNING)
+    _logging.getLogger("aiortc").addHandler(_wh)
 
     _patch_aioice_turn()
 
