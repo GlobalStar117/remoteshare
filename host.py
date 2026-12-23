@@ -669,8 +669,17 @@ class FastH264Encoder(H264Encoder):
         self.ctx, self.made, self.rate = None, 0.0, 0
         self.sps = self.pps = None
 
+    _frame_count = 0
+
     def encode(self, frame, force_keyframe=False):
-        return ENCODE_POOL.submit(H264Encoder.encode, self, frame, force_keyframe).result()
+        result = ENCODE_POOL.submit(H264Encoder.encode, self, frame, force_keyframe).result()
+        FastH264Encoder._frame_count += 1
+        n = FastH264Encoder._frame_count
+        payloads = result[0] if isinstance(result, tuple) else result
+        if n <= 3 or (n <= 30 and n % 10 == 0) or n % 300 == 0:
+            log("video encode #%d: %d payloads, %dx%d" % (
+                n, len(payloads), frame.width, frame.height))
+        return result
 
     def _open(self, w, h):
         import av
@@ -1082,6 +1091,8 @@ class ScreenTrack(MediaStreamTrack):
             if sct is not None:
                 sct.close()
 
+    _recv_count = 0
+
     async def recv(self):
         if self.readyState != "live":
             raise MediaStreamError
@@ -1098,6 +1109,11 @@ class ScreenTrack(MediaStreamTrack):
         frame.pts = int((time.monotonic() - self._t0) * VIDEO_CLOCK_RATE)
         frame.time_base = VIDEO_TIME_BASE
         frame.pict_type = PictureType.NONE   # a forced keyframe must not stick to a re-sent frame
+        ScreenTrack._recv_count += 1
+        n = ScreenTrack._recv_count
+        if n <= 3 or (n <= 30 and n % 10 == 0):
+            log("video recv #%d: %dx%d %s pts=%d" % (
+                n, frame.width, frame.height, frame.format.name, frame.pts))
         return frame
 
     def stop(self):
@@ -3493,6 +3509,14 @@ def main():
         log("WebRTC debug logging ON (aiortc + aioice)")
 
     _patch_aioice_turn()
+
+    # Diagnostic: log package versions to help debug connection issues
+    try:
+        import aiortc as _ao, aioice as _ai
+        log("versions: Python %s, aiortc %s, aioice %s" % (
+            sys.version.split()[0], _ao.__version__, _ai.__version__))
+    except Exception:  # noqa: BLE001
+        pass
 
     conf = load_conf()
     changed = False
