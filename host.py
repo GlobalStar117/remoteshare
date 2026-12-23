@@ -672,7 +672,12 @@ class FastH264Encoder(H264Encoder):
     _frame_count = 0
 
     def encode(self, frame, force_keyframe=False):
-        result = ENCODE_POOL.submit(H264Encoder.encode, self, frame, force_keyframe).result()
+        try:
+            result = ENCODE_POOL.submit(H264Encoder.encode, self, frame, force_keyframe).result()
+        except Exception as e:
+            import traceback
+            log("video encode FAILED: %s\n%s" % (e, traceback.format_exc()))
+            raise
         FastH264Encoder._frame_count += 1
         n = FastH264Encoder._frame_count
         payloads = result[0] if isinstance(result, tuple) else result
