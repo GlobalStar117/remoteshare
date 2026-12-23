@@ -694,7 +694,7 @@ class FastH264Encoder(H264Encoder):
             return max(rate, self.rate) > 2 * min(rate, self.rate) and now - self.made > 10
         return abs(rate - self.rate) > 0.3 * self.rate and now - self.made > 4
 
-    def _encode_frame(self, frame, force_keyframe):
+    def _encode_frame(self, frame, force_keyframe, **kwargs):
         rate, now, c = self.target_bitrate, time.monotonic(), self.ctx
         if c is not None and (frame.width != c.width or frame.height != c.height):
             c = self.ctx = None
@@ -3491,6 +3491,13 @@ def main():
             lg.setLevel(logging.DEBUG)
             lg.addHandler(h)
         log("WebRTC debug logging ON (aiortc + aioice)")
+
+    # Show aiortc warnings (the sender logs exceptions there)
+    import logging as _logging
+    _wh = _logging.StreamHandler(sys.stdout)
+    _wh.setFormatter(_logging.Formatter("[wrtc-WARN] %(name)s: %(message)s"))
+    _wh.setLevel(_logging.WARNING)
+    _logging.getLogger("aiortc").addHandler(_wh)
 
     _patch_aioice_turn()
 
