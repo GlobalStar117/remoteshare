@@ -670,7 +670,9 @@ class FastH264Encoder(H264Encoder):
         self.sps = self.pps = None
 
     def encode(self, frame, force_keyframe=False, **kwargs):
-        return ENCODE_POOL.submit(H264Encoder.encode, self, frame, force_keyframe, **kwargs).result()
+        return ENCODE_POOL.submit(
+            H264Encoder.encode, self, frame,
+            force_keyframe=force_keyframe, **kwargs).result()
 
     def _open(self, w, h):
         import av
