@@ -668,6 +668,10 @@ class FastH264Encoder(H264Encoder):
         self.opts = dict(VIDEO["options"])
         self.ctx, self.made, self.rate = None, 0.0, 0
         self.sps = self.pps = None
+        # aiortc 1.18+ removed target_bitrate from H264Encoder;
+        # the sender still sets it via hasattr check, so provide a default.
+        if not hasattr(self, "target_bitrate"):
+            self.target_bitrate = 3_000_000
 
     def encode(self, frame, force_keyframe=False, **kwargs):
         return ENCODE_POOL.submit(
