@@ -44,15 +44,19 @@ def _reg_value(root, path, name="", view=0):
         return None
 
 
+def _obs_dir():
+    import winreg
+    return _reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\OBS Studio") or r"C:\Program Files\obs-studio"
+
+
 def check_driver():
     import winreg
     dll64 = _reg_value(winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Classes\CLSID\{OBS_CLSID}\InprocServer32",
                        view=winreg.KEY_WOW64_64KEY)
     dll32 = _reg_value(winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Classes\CLSID\{OBS_CLSID}\InprocServer32",
                        view=winreg.KEY_WOW64_32KEY)
-    obs_dir = _reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\OBS Studio") or r"C:\Program Files\obs-studio"
     fix = ("Run the OBS Studio installer again, or in an administrator command prompt run:\n"
-           f"  \"{os.path.join(obs_dir, 'data', 'obs-plugins', 'win-dshow', 'virtualcam-install.bat')}\"\n"
+           f"  \"{os.path.join(_obs_dir(), 'data', 'obs-plugins', 'win-dshow', 'virtualcam-install.bat')}\"\n"
            "then restart the browser / meeting app.")
     if dll64 and os.path.exists(dll64):
         _report(True, "OBS Virtual Camera driver is installed (64-bit)")
@@ -62,8 +66,55 @@ def check_driver():
         _report(None, "OBS Virtual Camera driver is missing for 32-bit apps (only matters for old 32-bit apps)", fix)
 
 
+def _session_id(pid=None):
+    import ctypes
+    sid = ctypes.c_ulong()
+    if ctypes.windll.kernel32.ProcessIdToSessionId(pid or os.getpid(), ctypes.byref(sid)):
+        return sid.value
+    return None
+
+
+def _processes(name):
+    """[(pid, session id, command line)] of running processes with this image name."""
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
+          "ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.SessionId, $_.CommandLine }" % name)
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
+                             text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = line.strip().split("|", 2)
+        if len(parts) == 3 and parts[0].isdigit():
+            rows.append((int(parts[0]), int(parts[1]) if parts[1].isdigit() else None, parts[2]))
+    return rows
+
+
+def _receivers():
+    """Running receivers as [(session id, port)]. A receiver shows up as two python.exe processes (the venv
+    launcher and the interpreter); both have the same session and command line, so duplicates are dropped."""
+    import re
+    found = set()
+    for _pid, session, cmd in _processes("python.exe"):
+        if re.search(r"-m\s+remotecam\s+receive\b", cmd or ""):
+            m = re.search(r"--port[ =](\d+)", cmd)
+            found.add((session, int(m.group(1)) if m else P.DEFAULT_PORT))
+    return sorted(found, key=lambda r: (r[0] is None, r))
+
+
+def check_obs_running():
+    if any(True for _ in _processes("obs64.exe")):
+        _report(None, "OBS Studio is open",
+                "Close OBS. If its own virtual camera is on, it takes the camera from RemoteCam (and the\n"
+                "receiver can't start). RemoteCam doesn't need OBS to be open.")
+        return True
+    return False
+
+
 def check_receiver(port):
-    """True when something on this port answers like a RemoteCam receiver."""
+    """True when a receiver feeds the camera in this session (whether or not it answers on this port).
+    Reports where a receiver is when it isn't the expected one."""
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
             s.sendall(P.MAGIC + os.urandom(16))
@@ -71,15 +122,84 @@ def check_receiver(port):
             ok = s.recv(len(P.MAGIC)) == P.MAGIC
     except OSError:
         ok = False
+    here = _session_id()
+    running = _receivers()
     if ok:
+        others = [r for r in running if r[0] not in (None, here)]
+        if others and not any(r[0] == here for r in running):
+            _report(False, f"The receiver on port {port} runs in another Windows session (session {others[0][0]}; "
+                           f"this is session {here})",
+                    "Meeting apps here can't see its picture. Close that receiver and start receive.bat in this\n"
+                    "session, where you open the meeting.")
+            return False
         _report(True, f"The RemoteCam receiver is running (port {port})")
+        return True
+    in_session = any(r[0] == here for r in running)
+    other_port = [r for r in running if r[1] != port]
+    other_session = [r for r in running if r[0] not in (None, here)]
+    if other_port:
+        _report(None, f"No receiver on port {port}, but one runs with --port {other_port[0][1]}",
+                f"Check that port instead:  check-camera.bat --port {other_port[0][1]}\n"
+                f"(the sender then needs the same port:  send.bat <vps>:{other_port[0][1]})")
+    elif other_session:
+        _report(False, f"The receiver runs in another Windows session (session {other_session[0][0]}; "
+                       f"this is session {here})",
+                "Meeting apps here can't see its picture. Close that receiver and start receive.bat in this\n"
+                "session, where you open the meeting.")
+    elif running:
+        _report(False, f"A receiver is running but doesn't answer on port {port}",
+                "Look at the receiver window for an error, or close it and start receive.bat again.")
     else:
-        _report(False, f"No RemoteCam receiver answers on port {port}",
-                "Start receive.bat (in this same remote desktop session), then run this check again.")
-    return ok
+        _report(False, "The RemoteCam receiver isn't running",
+                "Start receive.bat (in this remote desktop session) and keep its window open, then run this\n"
+                "check again. The camera only shows your picture while the receiver runs.")
+    return in_session
 
 
-def check_picture(receiver_up):
+def _looks_like_obs_placeholder(img):
+    """True when the picture is OBS's own "camera off" image (the OBS logo on dark blue), however it was scaled.
+    Both the colours and the shapes must match, so a plain dark picture doesn't count."""
+    try:
+        import cv2
+        import numpy as np
+        ph = cv2.imread(os.path.join(_obs_dir(), "data", "obs-plugins", "win-dshow", "placeholder.png"))
+        if ph is None:
+            return False
+        h, w = img.shape[:2]
+        small = (64, 36)
+
+        def shrink(x):
+            return cv2.resize(x, small, interpolation=cv2.INTER_AREA).astype(np.float64)
+
+        a = shrink(img)
+        candidates = [ph]  # stretched
+        ph_h = h * ph.shape[1] // w
+        if ph_h <= ph.shape[0]:  # cropped top and bottom to the frame's shape
+            y = (ph.shape[0] - ph_h) // 2
+            candidates.append(ph[y:y + ph_h])
+        else:  # cropped at the sides
+            ph_w = w * ph.shape[0] // h
+            x = (ph.shape[1] - ph_w) // 2
+            candidates.append(ph[:, x:x + ph_w])
+        fit_h = ph.shape[0] * w // ph.shape[1]
+        if fit_h <= h:  # letterboxed into the frame
+            box = np.zeros_like(img)
+            y = (h - fit_h) // 2
+            box[y:y + fit_h] = cv2.resize(ph, (w, fit_h), interpolation=cv2.INTER_AREA)
+            candidates.append(box)
+        for c in candidates:
+            b = shrink(c)
+            if np.abs(a - b).mean() >= 20 or a.std() < 5:
+                continue
+            corr = np.corrcoef(a.ravel(), b.ravel())[0, 1]
+            if corr > 0.85:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def check_picture(receiver_up, obs_open):
     """Read the camera the way Zoom or Teams would, and say what an app would see."""
     try:
         import cv2
@@ -92,8 +212,8 @@ def check_picture(receiver_up):
         _report(False, f"Windows doesn't list \"{CAMERA}\" (cameras: {', '.join(names) or 'none'})",
                 "Install OBS Studio, or repair it (see the driver line above).")
         return
-    _report(True, f"Windows lists \"{CAMERA}\"" + (f" (other cameras: {', '.join(n for n in names if n != CAMERA)})"
-                                                   if len(names) > 1 else ""))
+    others = [n for n in names if n != CAMERA]
+    _report(True, f"Windows lists \"{CAMERA}\"" + (f" (other cameras: {', '.join(others)})" if others else ""))
     cap = cv2.VideoCapture(names.index(CAMERA), cv2.CAP_DSHOW)
     img = None
     if cap.isOpened():
@@ -103,19 +223,29 @@ def check_picture(receiver_up):
             if ok:
                 img = frame
     cap.release()
+    start_here = "Start receive.bat in this session; the camera only shows your picture while the receiver runs."
     if img is None:
-        if receiver_up:
-            fix = ("The receiver is running, but in another Windows session or user account (for example as a\n"
-                   "service, or in another Remote Desktop login). Close it and start receive.bat here, in the\n"
-                   "session where you open the meeting.")
-        else:
-            fix = "Start receive.bat in this session; the camera only works while the receiver runs."
-        _report(False, f"Apps can't open \"{CAMERA}\": nothing feeds it in this session", fix)
+        _report(False, f"Apps can't open \"{CAMERA}\": nothing feeds it in this session",
+                start_here if not receiver_up else
+                "The receiver may be running in another Windows session or user account. Start receive.bat in\n"
+                "this session, where you open the meeting.")
+    elif _looks_like_obs_placeholder(img):
+        _report(False, f"\"{CAMERA}\" shows OBS's \"camera off\" picture: nothing feeds it",
+                start_here + "\nMeet shows the same OBS logo picture until then.")
     elif img.mean() < 3 and img.std() < 3:
-        _report(None, f"\"{CAMERA}\" works but shows black: no sender is connected",
-                "Start send.bat on your own computer and check that its window says Live.")
-    else:
+        if receiver_up:
+            _report(None, f"\"{CAMERA}\" works but shows black: no sender is connected",
+                    "Start send.bat on your own computer and check that its window says Live.")
+        else:
+            _report(False, f"\"{CAMERA}\" shows black, and not from RemoteCam (the receiver isn't running)",
+                    "OBS itself is probably feeding it (Start Virtual Camera). Close OBS, then start receive.bat."
+                    if obs_open else start_here)
+    elif receiver_up:
         _report(True, f"\"{CAMERA}\" shows your picture ({img.shape[1]}x{img.shape[0]})")
+    else:
+        _report(False, f"\"{CAMERA}\" shows a picture, but it doesn't come from RemoteCam (the receiver isn't running)",
+                ("OBS itself is feeding the camera (Start Virtual Camera). Close OBS, then start receive.bat."
+                 if obs_open else "Another program is feeding the camera. Close it, then start receive.bat."))
 
 
 def check_privacy():
@@ -255,8 +385,9 @@ def run(port):
         return 1
     print("Checking why a meeting app might not show the RemoteCam camera...\n")
     check_driver()
+    obs_open = check_obs_running()
     up = check_receiver(port)
-    check_picture(up)
+    check_picture(up, obs_open)
     check_privacy()
     check_media_foundation()
     print("       (checking Chrome / Edge, this takes a few seconds...)")
