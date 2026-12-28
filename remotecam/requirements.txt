@@ -1,0 +1,7 @@
+# RemoteCam. The same packages on both sides; each side imports only what it uses.
+av>=12                  # H.264 encode (sender) and decode (receiver); the wheels include FFmpeg with x264
+numpy>=1.24
+cryptography>=41        # AES-GCM / HKDF for the encrypted connection
+opencv-python-headless>=4.8               # sender: webcam capture
+pyvirtualcam>=0.12                        # receiver: the virtual camera device (OBS / Unity Capture / v4l2loopback)
+pygrabber>=0.2; sys_platform == "win32"   # sender: camera names on Windows
