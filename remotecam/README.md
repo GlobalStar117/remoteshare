@@ -72,9 +72,34 @@ Close the sender window (or press Ctrl+C) to stop. The webcam light goes off.
 
 ## 3. In the meeting
 
-On the VPS, choose **OBS Virtual Camera** as the camera in Zoom, Teams, or the browser for Meet. In a browser,
-allow camera access when the site asks. Restart a meeting app that was already open when you installed OBS, or
-it won't list the new camera.
+On the VPS, choose **OBS Virtual Camera** as the camera in Zoom, Teams, or the browser for Meet.
+
+**Google Meet** (Chrome or Edge on the VPS):
+
+1. Open Meet in the browser **on the VPS**, inside your remote desktop, not on your own PC.
+2. If the browser was already open when you installed OBS, restart it completely: type `chrome://restart`
+   (or `edge://restart`) in the address bar. Until then it keeps its old camera list.
+3. In Meet, open the three-dot menu, then **Settings → Video → Camera**, and choose **OBS Virtual Camera**.
+   Until you allow camera access, the browser shows a site only one camera, so allow it when Meet asks. If it
+   says the camera is blocked, click the icon left of the address, set **Camera** to **Allow**, and reload.
+
+**Don't click "Start Virtual Camera" in OBS.** It fails with *"Starting the output failed"* while RemoteCam runs,
+which is normal: only one program can feed the camera, and RemoteCam already does. You can close OBS.
+
+**If the camera still doesn't show up**, run **`check-camera.bat`** on the VPS while `receive.bat` is running. It
+checks the OBS driver, the receiver, the picture apps actually get, Windows' camera privacy switches, Media
+Foundation on Windows Server, and whether Chrome and Edge list the camera, and it says what to fix:
+
+```
+[ OK ] OBS Virtual Camera driver is installed (64-bit)
+[ OK ] The RemoteCam receiver is running (port 8790)
+[ OK ] Windows lists "OBS Virtual Camera"
+[ OK ] "OBS Virtual Camera" shows your picture (640x480)
+[ OK ] Windows camera privacy allows apps to use cameras
+[ OK ] Media Foundation is installed
+[ OK ] Chrome lists "OBS Virtual Camera"
+[ OK ] Edge lists "OBS Virtual Camera"
+```
 
 Your own preview may look mirrored. That's the meeting app's self-view; the other people see you the right way
 round.
@@ -196,10 +221,12 @@ password is stored there in plain text, like RemoteShare's own host password.
 
 | Problem | What to do |
 |---|---|
+| Google Meet doesn't list *OBS Virtual Camera* | See [In the meeting](#3-in-the-meeting): restart the browser, allow camera access, then run `check-camera.bat`. |
+| OBS says *Failed to start virtual camera* | Normal while the receiver runs; RemoteCam is already feeding the camera. Close OBS. |
 | Receiver says *OBS Virtual Camera is already in use* | OBS itself has its virtual camera running (click *Stop Virtual Camera* in OBS), or another receiver is already running. |
 | Receiver says *Could not open a virtual camera* | OBS Studio isn't installed, or its virtual camera wasn't registered. Run the OBS installer again. Or install [Unity Capture](https://github.com/schellingb/UnityCapture) and use `--backend unitycapture`. |
 | The meeting app doesn't list *OBS Virtual Camera* | Restart the app. On **Windows Server**, camera support in many apps needs Media Foundation: in an admin PowerShell run `Install-WindowsFeature Server-Media-Foundation`, then restart the VPS. |
-| The camera is black in the meeting | No sender is connected. Look at the sender window. Also make sure `receive.bat` runs in the same session as the meeting app. |
+| The camera is black in the meeting | No sender is connected. Look at the sender window. Also make sure `receive.bat` runs in the same session as the meeting app (`check-camera.bat` tells you). |
 | Sender says *Can't connect ... timed out* | A firewall is blocking TCP 8790: run `open-firewall.bat` on the VPS and check the provider's firewall. |
 | Sender says *connection refused* | The receiver isn't running, or listens on another port. |
 | Sender says *Sign-in failed: wrong password* | Copy the password from the receiver window again (`receive.bat --show-password`). |
@@ -221,6 +248,7 @@ OBS's virtual camera.
 receive.bat         VPS: run the receiver (installs on first run)
 send.bat            PC: run the sender (installs on first run)
 open-firewall.bat   VPS: allow the receiver's port through Windows Firewall
+check-camera.bat    VPS: find out why a meeting app doesn't show the camera
 setup.bat           creates .venv and installs requirements.txt
 remotecam.sh        Linux / macOS launcher
 remotecam/
@@ -230,6 +258,7 @@ remotecam/
   receiver.py       virtual camera output (NV12, pushed as soon as decoded), H.264 decoding,
                     sign-in limits, one-sender-at-a-time
   protocol.py       sign-in handshake and the encrypted message channel
+  check.py          the camera check behind check-camera.bat
   util.py           console output, saved settings, test pattern
 tests/
   test_remotecam.py protocol, sign-in and a full localhost stream (no webcam or OBS needed)

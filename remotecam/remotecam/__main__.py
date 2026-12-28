@@ -45,6 +45,9 @@ def _parser():
                    help="flip the picture left to right (--no-mirror turns it off again)")
     s.add_argument("--list", action="store_true", help="list the cameras and exit")
     s.add_argument("--forget", action="store_true", help="forget the saved address and password, then exit")
+
+    c = sub.add_parser("check", help="on the VPS: find out why a meeting app doesn't show the camera")
+    c.add_argument("--port", type=int, default=P.DEFAULT_PORT, help="the receiver's port")
     return ap
 
 
@@ -180,6 +183,9 @@ def _send(args):
 def main(argv=None):
     args = _parser().parse_args(argv)
     try:
+        if args.cmd == "check":
+            from .check import run
+            return run(args.port)
         return _receive(args) if args.cmd == "receive" else _send(args)
     except KeyboardInterrupt:
         return 0
