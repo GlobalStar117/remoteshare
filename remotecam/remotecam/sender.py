@@ -60,11 +60,22 @@ def camera_names():
         return []
 
 
+def _is_virtual(name):
+    return any(h in name.lower() + " " for h in _VIRTUAL_HINTS)
+
+
+def _source_note(name):
+    if "obs virtual camera" in name.lower():
+        return "virtual: open OBS on this computer and click Start Virtual Camera first"
+    return "virtual camera" if _is_virtual(name) else ""
+
+
 def list_cameras():
     names = camera_names()
     if names:
         for i, n in enumerate(names):
-            print(f"  {i}: {n}")
+            note = _source_note(n)
+            print(f"  {i}: {n}" + (f"   ({note})" if note else ""))
         return
     cv2 = _cv2()
     found = False
@@ -79,6 +90,34 @@ def list_cameras():
         print("  No camera found.")
 
 
+def choose_source(current, ask=input):
+    """Show the video sources as a numbered menu and return the chosen one (a camera name, a number where names
+    aren't available, or 'test'). Enter keeps the current one."""
+    names = camera_names()
+    if not names and sys.platform == "win32":
+        print("No camera found on this computer.")
+    entries = [(n, n) for n in names] if names else [(str(i), f"camera {i}") for i in range(6)]
+    entries.append(("test", "Test pattern (colour bars, no camera needed)"))
+    try:
+        _, now = resolve_camera(current)
+    except SystemExit:
+        now = current or "none"
+    print("\nVideo sources on this computer:")
+    for i, (_, label) in enumerate(entries, 1):
+        note = _source_note(label)
+        print(f"  {i}. {label}" + (f"   ({note})" if note else ""))
+    print(f"\nNow using: {now}")
+    while True:
+        answer = ask("Choose a number (Enter keeps the current one): ").strip()
+        if not answer:
+            return current
+        if answer.isdigit() and 1 <= int(answer) <= len(entries):
+            spec, label = entries[int(answer) - 1]
+            print(f"Video source: {label.split(' (')[0]}")
+            return spec
+        print(f"Type a number from 1 to {len(entries)}.")
+
+
 def resolve_camera(spec):
     """Turn --camera into (what OpenCV opens, a readable name). None picks the first camera that isn't virtual."""
     spec = (spec or "").strip()
@@ -89,18 +128,22 @@ def resolve_camera(spec):
     names = camera_names()
     if not spec:
         for i, n in enumerate(names):
-            if not any(h in n.lower() + " " for h in _VIRTUAL_HINTS):
+            if not _is_virtual(n):
                 return i, n
         return 0, names[0] if names else "camera 0"
     if spec.isdigit():
         i = int(spec)
         return i, names[i] if i < len(names) else f"camera {i}"
+    for i, n in enumerate(names):  # the exact name first, so "USB Camera" never picks "USB Camera 2"
+        if spec.lower() == n.lower():
+            return i, n
     for i, n in enumerate(names):
         if spec.lower() in n.lower():
             return i, n
     if not names:
         raise SystemExit("Can't look up cameras by name here; use a number instead (see --list).")
-    raise SystemExit(f"No camera name contains {spec!r}. Cameras: " + ", ".join(names))
+    raise SystemExit(f"No camera name contains {spec!r}. Cameras: " + ", ".join(names) +
+                     "\nRun choose-source.bat to pick one.")
 
 
 class CameraSource:
@@ -163,7 +206,11 @@ class CameraSource:
                 cap = self._open()
                 if cap is None:
                     if not warned:
-                        log(f"Can't open {self.label}. Is another app using it? Retrying...")
+                        if "obs virtual camera" in self.label.lower():
+                            log("OBS Virtual Camera gives no picture yet: open OBS on this computer and click "
+                                "Start Virtual Camera. Waiting...")
+                        else:
+                            log(f"Can't open {self.label}. Is another app using it? Retrying...")
                         warned = True
                     stop.wait(2)
                     continue

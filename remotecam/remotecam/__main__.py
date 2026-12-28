@@ -43,6 +43,8 @@ def _parser():
     s.add_argument("--bitrate", type=int, help="most kbit/s to send (default: about 2500 for 720p at 30 fps)")
     s.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=None,
                    help="flip the picture left to right (--no-mirror turns it off again)")
+    s.add_argument("--choose", action="store_true",
+                   help="pick the video source from a menu (remembered), then start sending")
     s.add_argument("--list", action="store_true", help="list the cameras and exit")
     s.add_argument("--forget", action="store_true", help="forget the saved address and password, then exit")
 
@@ -153,6 +155,12 @@ def _send(args):
         return value if value is not None else conf.get(name, default)
 
     camera_spec = pick("camera", None)
+    if args.choose:
+        if not interactive:
+            raise SystemExit("--choose needs a console window to ask in.")
+        camera_spec = S.choose_source(camera_spec)
+        conf["camera"] = camera_spec
+        save_conf("sender", conf)  # remembered even if the first connection fails
     mode, encoder, scale = pick("mode", "balanced"), pick("encoder", "auto"), float(pick("scale", 1.0))
     bitrate, mirror = pick("bitrate", None), bool(pick("mirror", False))
     if not 0.25 <= scale <= 1:

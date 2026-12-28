@@ -201,6 +201,35 @@ class HelpersTest(unittest.TestCase):
         self.assertLess(took, 0.05)
 
 
+class SourceChoiceTest(unittest.TestCase):
+    NAMES = ["USB Camera 2", "USB Camera", "Unity Video Capture", "OBS Virtual Camera"]
+
+    def setUp(self):
+        self._names = S.camera_names
+        S.camera_names = lambda: list(self.NAMES)
+
+    def tearDown(self):
+        S.camera_names = self._names
+
+    def test_default_skips_virtual_cameras(self):
+        self.assertEqual(S.resolve_camera(None), (0, "USB Camera 2"))
+
+    def test_exact_name_wins_over_partial(self):
+        self.assertEqual(S.resolve_camera("USB Camera"), (1, "USB Camera"))
+        self.assertEqual(S.resolve_camera("obs virtual camera"), (3, "OBS Virtual Camera"))
+        self.assertEqual(S.resolve_camera("unity"), (2, "Unity Video Capture"))
+
+    def test_menu_returns_the_chosen_source(self):
+        answers = iter(["9", "x", "4"])  # out of range, not a number, then OBS Virtual Camera
+        chosen = S.choose_source("USB Camera", ask=lambda prompt: next(answers))
+        self.assertEqual(chosen, "OBS Virtual Camera")
+        self.assertEqual(S.resolve_camera(chosen), (3, "OBS Virtual Camera"))
+
+    def test_menu_enter_keeps_current_and_offers_test_pattern(self):
+        self.assertEqual(S.choose_source("USB Camera", ask=lambda prompt: ""), "USB Camera")
+        self.assertEqual(S.choose_source(None, ask=lambda prompt: "5"), "test")
+
+
 class StreamTest(unittest.TestCase):
     def test_sender_to_virtual_camera(self):
         sinks = []

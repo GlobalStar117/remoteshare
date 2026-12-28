@@ -104,17 +104,37 @@ Foundation on Windows Server, and whether Chrome and Edge list the camera, and i
 Your own preview may look mirrored. That's the meeting app's self-view; the other people see you the right way
 round.
 
-## Choosing the camera on your PC
+## Choosing the video source on your PC
 
-```bat
-send.bat --list                 :: show the cameras
-send.bat --camera 1             :: by number
-send.bat --camera "Logitech"    :: by part of its name
-send.bat --camera test          :: send a test pattern instead (checks the whole path without a webcam)
+By default the sender uses your webcam: the first camera that isn't a virtual one. To send something else,
+double-click **`choose-source.bat`**:
+
+```
+Video sources on this computer:
+  1. USB Camera
+  2. Unity Video Capture   (virtual camera)
+  3. OBS Virtual Camera   (virtual: open OBS on this computer and click Start Virtual Camera first)
+  4. Test pattern (colour bars, no camera needed)
+
+Now using: USB Camera
+Choose a number (Enter keeps the current one): 3
 ```
 
-By default the sender uses the first camera that isn't a virtual one (it skips OBS, Snap Camera and similar).
-The choice is saved with the address.
+It starts sending right away, and the choice is saved, so `send.bat` uses it from then on. Run
+`choose-source.bat` again to switch back.
+
+**Sending OBS from your PC.** Pick **OBS Virtual Camera** to send whatever OBS shows on your PC: scenes, overlays,
+a background, effects. Open OBS **on your PC** and click **Start Virtual Camera** there. If you forget, the
+sender waits and tells you. This is OBS on your own PC; on the VPS you still don't touch OBS.
+
+From a command prompt, the same choice is:
+
+```bat
+send.bat --list                          :: show the video sources
+send.bat --camera "OBS Virtual Camera"   :: by name (or part of it)
+send.bat --camera 1                      :: by number, as --list shows it
+send.bat --camera test                   :: the test pattern
+```
 
 ## Speed options
 
@@ -247,6 +267,7 @@ OBS's virtual camera.
 ```
 receive.bat         VPS: run the receiver (installs on first run)
 send.bat            PC: run the sender (installs on first run)
+choose-source.bat   PC: pick what to send (webcam, OBS Virtual Camera, another camera, test pattern)
 open-firewall.bat   VPS: allow the receiver's port through Windows Firewall
 check-camera.bat    VPS: find out why a meeting app doesn't show the camera
 setup.bat           creates .venv and installs requirements.txt
