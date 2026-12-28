@@ -3,6 +3,7 @@
     .venv\\Scripts\\python.exe -m unittest discover -s tests -v
 """
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -228,6 +229,27 @@ class SourceChoiceTest(unittest.TestCase):
     def test_menu_enter_keeps_current_and_offers_test_pattern(self):
         self.assertEqual(S.choose_source("USB Camera", ask=lambda prompt: ""), "USB Camera")
         self.assertEqual(S.choose_source(None, ask=lambda prompt: "5"), "test")
+
+
+class BackgroundTest(unittest.TestCase):
+    def test_password_options_are_not_repeated_at_sign_in(self):
+        from remotecam.__main__ import _without_password_options as strip
+        self.assertEqual(strip(["--size", "1920x1080", "--new-password", "--password", "abc def", "--fps", "24",
+                                "--password=xyz", "--show-password"]), ["--size", "1920x1080", "--fps", "24"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows process check")
+    def test_pid_file_identifies_this_process_only(self):
+        from remotecam import background as B
+        B._write_pid()
+        try:
+            self.assertEqual(B.running_pid(), os.getpid())
+            info = json.loads(B.PID_FILE.read_text("utf-8"))
+            info["started"] += 1  # same PID, different process start: a reused PID must not count
+            B.PID_FILE.write_text(json.dumps(info), "utf-8")
+            self.assertIsNone(B.running_pid())
+        finally:
+            B.PID_FILE.unlink(missing_ok=True)
+        self.assertIsNone(B._process_started(2 ** 31 - 2))
 
 
 class StreamTest(unittest.TestCase):

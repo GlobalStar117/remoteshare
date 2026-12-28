@@ -96,7 +96,7 @@ def _receivers():
     launcher and the interpreter); both have the same session and command line, so duplicates are dropped."""
     import re
     found = set()
-    for _pid, session, cmd in _processes("python.exe"):
+    for _pid, session, cmd in _processes("python.exe") + _processes("pythonw.exe"):  # pythonw: background mode
         if re.search(r"-m\s+remotecam\s+receive\b", cmd or ""):
             m = re.search(r"--port[ =](\d+)", cmd)
             found.add((session, int(m.group(1)) if m else P.DEFAULT_PORT))
@@ -148,11 +148,13 @@ def check_receiver(port):
                 "session, where you open the meeting.")
     elif running:
         _report(False, f"A receiver is running but doesn't answer on port {port}",
-                "Look at the receiver window for an error, or close it and start receive.bat again.")
+                "It's waiting for the camera or the port. receive-background-status.bat (or the receiver window)\n"
+                "shows why, for example OBS Virtual Camera being in use by another program.")
     else:
         _report(False, "The RemoteCam receiver isn't running",
-                "Start receive.bat (in this remote desktop session) and keep its window open, then run this\n"
-                "check again. The camera only shows your picture while the receiver runs.")
+                "Start receive-background-start.bat (runs hidden, and at every sign-in), or receive.bat and\n"
+                "keep its window open, then run this check again. The camera only shows your picture while\n"
+                "the receiver runs.")
     return in_session
 
 

@@ -41,6 +41,32 @@ Run `receive.bat` in the desktop session where you join meetings, meaning the Re
 session you are logged into. Don't run it as a service: services run in a separate session, and meeting apps
 can't see a camera fed from there.
 
+### Run the receiver without a window
+
+Double-click **`receive-background-start.bat`** instead of `receive.bat`. The receiver then runs hidden, with no
+command window, and starts by itself every time you sign in to Windows on the VPS:
+
+```
+The RemoteCam receiver is running in the background (no window).
+  Virtual camera:  OBS Virtual Camera, 1280x720 at 30 fps
+  Password:        k7mq-2xpw-r9tn
+  Starts by itself when you sign in to Windows: yes
+```
+
+| File | What it does |
+|---|---|
+| `receive-background-start.bat` | Start it hidden, and at every sign-in. Receiver options pass through, e.g. `--size 1920x1080`. Add `--no-autostart` to run it now without starting at sign-in. |
+| `receive-background-status.bat` | Shows whether it runs, the password and the last log lines. |
+| `receive-background-stop.bat` | Stops it and removes it from sign-in. |
+
+If it can't start, for example because OBS's own virtual camera is on, it tries again every 10 seconds and
+starts as soon as the problem is gone. The log is `%USERPROFILE%\.remotecam\receiver.log`.
+
+It runs only while you are signed in to the VPS, because meetings need a signed-in desktop anyway. Disconnecting
+from Remote Desktop is fine; signing out stops it. This is deliberately not a Windows service: services run in a
+separate hidden session, and OBS Virtual Camera only shares its picture within one session, so the meeting would
+show nothing.
+
 **To check the VPS side on its own:** run `receive.bat --test`, open the meeting app's video settings (or the
 Windows Camera app) and choose **OBS Virtual Camera**. You should see colour bars with a white block moving across.
 
@@ -270,6 +296,8 @@ send.bat            PC: run the sender (installs on first run)
 choose-source.bat   PC: pick what to send (webcam, OBS Virtual Camera, another camera, test pattern)
 open-firewall.bat   VPS: allow the receiver's port through Windows Firewall
 check-camera.bat    VPS: find out why a meeting app doesn't show the camera
+receive-background-start.bat / -status.bat / -stop.bat
+                    VPS: run the receiver with no window and at every sign-in
 setup.bat           creates .venv and installs requirements.txt
 remotecam.sh        Linux / macOS launcher
 remotecam/
@@ -280,6 +308,7 @@ remotecam/
                     sign-in limits, one-sender-at-a-time
   protocol.py       sign-in handshake and the encrypted message channel
   check.py          the camera check behind check-camera.bat
+  background.py     hidden receiver: sign-in shortcut, PID file, log, retry
   util.py           console output, saved settings, test pattern
 tests/
   test_remotecam.py protocol, sign-in and a full localhost stream (no webcam or OBS needed)

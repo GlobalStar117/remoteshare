@@ -7,7 +7,7 @@ import sys
 
 from . import __version__
 from . import protocol as P
-from .util import gen_password, load_conf, local_address, parse_server, parse_size, save_conf
+from .util import gen_password, load_conf, local_address, log, parse_server, parse_size, save_conf
 
 
 def _parser():
@@ -29,6 +29,14 @@ def _parser():
     r.add_argument("--password", help="set your own password (12+ characters) and keep it")
     r.add_argument("--new-password", action="store_true", help="make a new random password")
     r.add_argument("--show-password", action="store_true", help="print the password and exit")
+    r.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # set by `background start`
+
+    b = sub.add_parser("background", help="on the VPS: run the receiver with no window, and at every sign-in",
+                       description="start: run the receiver hidden (receiver options pass through, plus "
+                                   "--no-autostart to skip starting at sign-in); stop: stop it and remove it from "
+                                   "sign-in; status: show whether it runs, the password and the last log lines.")
+    b.add_argument("action", choices=["start", "stop", "status"])
+    b.add_argument("options", nargs=argparse.REMAINDER, help="receiver options for start, e.g. --size 1920x1080")
 
     s = sub.add_parser("send", help="on your computer: stream its webcam to the receiver")
     s.add_argument("server", nargs="?", help="the VPS address, with :port if it isn't the default")
@@ -53,9 +61,8 @@ def _parser():
     return ap
 
 
-def _receive(args):
-    from .receiver import Receiver, VirtualCamera, camera_help
-
+def _receiver_conf(args):
+    """The receiver's saved settings, after applying --password / --new-password (a new password gets a new salt)."""
     conf = load_conf("receiver")
     changed = False
     if args.password:
@@ -71,9 +78,43 @@ def _receive(args):
         path = save_conf("receiver", conf)
         if args.password or args.new_password:
             print(f"Password saved in {path}")
+    return conf
+
+
+def _without_password_options(options):
+    """Receiver options minus the one-time password ones, which must not be repeated at every sign-in."""
+    out, skip = [], False
+    for o in options:
+        if skip:
+            skip = False
+        elif o in ("--new-password", "--show-password"):
+            pass
+        elif o == "--password":
+            skip = True
+        elif not o.startswith("--password="):
+            out.append(o)
+    return out
+
+
+def _receive(args):
+    conf = _receiver_conf(args)
     if args.show_password:
         print(conf["password"])
         return 0
+    if not args.background and sys.platform == "win32":
+        from .background import running_pid
+        if running_pid():
+            print("The receiver is already running in the background (no window), so there is nothing to start.\n"
+                  "See it with receive-background-status.bat; stop it with receive-background-stop.bat.")
+            return 1
+    if args.background:
+        from .background import supervise
+        return supervise(lambda: _receive_once(args, conf))
+    return _receive_once(args, conf)
+
+
+def _receive_once(args, conf):
+    from .receiver import Receiver, VirtualCamera, camera_help
 
     width, height = parse_size(args.size)
     if not 1 <= args.fps <= 60:
@@ -109,7 +150,10 @@ def _receive(args):
               f" --password {password}\n"
               f"(this machine's own address is {addr}; on most VPSs that is also the public one)\n\n"
               f"In Zoom, Teams, Meet or any other app on this machine, choose the camera \"{vcam.device}\".\n"
-              f"Press Ctrl+C to stop.\n", flush=True)
+              + ("Stop it with receive-background-stop.bat.\n" if args.background else "Press Ctrl+C to stop.\n"),
+              flush=True)
+        if args.background:
+            log(f"Ready: \"{vcam.device}\" {width}x{height}, waiting for the sender on port {port}.")
         await receiver.serve()
 
     try:
@@ -194,6 +238,16 @@ def main(argv=None):
         if args.cmd == "check":
             from .check import run
             return run(args.port)
+        if args.cmd == "background":
+            from . import background
+            if args.action == "start":
+                options = [o for o in args.options if o != "--no-autostart"]
+                # Parse now, so a mistyped option shows here rather than in the hidden process. Password options
+                # apply once, now; the rest go to the receiver (and to the sign-in shortcut).
+                _receiver_conf(_parser().parse_args(["receive", *options]))
+                return background.start(_without_password_options(options),
+                                        autostart="--no-autostart" not in args.options)
+            return background.stop() if args.action == "stop" else background.status()
         return _receive(args) if args.cmd == "receive" else _send(args)
     except KeyboardInterrupt:
         return 0
