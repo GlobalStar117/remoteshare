@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np  # noqa: E402
 
+from remotecam import audio as A  # noqa: E402
 from remotecam import protocol as P  # noqa: E402
 from remotecam import sender as S  # noqa: E402
 from remotecam.receiver import H264Decoder, Receiver, VirtualCamera, to_rgb  # noqa: E402
@@ -231,6 +232,238 @@ class SourceChoiceTest(unittest.TestCase):
         self.assertEqual(S.choose_source(None, ask=lambda prompt: "5"), "test")
 
 
+class SoundTest(unittest.TestCase):
+    MICS = [("Microphone (USB Camera)", False), ("Microphone (2- USB Audio Device)", True),
+            ("CABLE Output (VB-Audio Virtual Cable)", False)]
+    OUTS = [("Speakers (Realtek(R) Audio)", True), ("CABLE Input (VB-Audio Virtual Cable)", False)]
+
+    def setUp(self):
+        self._devices = A.devices
+        A.devices = lambda kind: list(self.MICS if kind == "in" else self.OUTS)
+
+    def tearDown(self):
+        A.devices = self._devices
+
+    def test_opus_round_trip(self):
+        enc, dec = A.OpusEncoder(64), A.OpusDecoder(A.OpusEncoder(64).extradata)
+        t = np.arange(48000)
+        tone = (np.sin(2 * np.pi * 440 * t / 48000) * 12000).astype(np.int16)
+        out = []
+        for i in range(100):
+            packets = enc.encode(tone[i * 480:(i + 1) * 480])
+            self.assertEqual(len(packets), 1, "the encoder held sound back")
+            self.assertLess(len(packets[0]), 200)
+            pcm = dec.decode(packets[0])
+            self.assertIsNotNone(pcm, "the decoder held sound back")
+            out.append(pcm)
+        out = np.concatenate(out).astype(float)
+        ref = tone[:len(out)].astype(float)
+        self.assertGreater(np.corrcoef(out[2000:], ref[2000:])[0, 1], 0.99)
+
+    def test_choosing_the_sound_source(self):
+        self.assertEqual(A.resolve_audio(None), ("mic", "Microphone (2- USB Audio Device)",
+                                                 "Microphone (2- USB Audio Device)"))
+        self.assertEqual(A.resolve_audio("usb camera")[1], "Microphone (USB Camera)")
+        self.assertEqual(A.resolve_audio("0")[1], "Microphone (USB Camera)")
+        self.assertEqual(A.resolve_audio("off")[0], "off")
+        self.assertEqual(A.resolve_audio("test")[0], "test")
+        with self.assertRaises(SystemExit):
+            A.resolve_audio("nothing like this")
+        # Menu: 1 Windows default, 2-4 the microphones, 5 test tone, 6 no sound.
+        answers = iter(["7", "4"])
+        self.assertEqual(A.choose_audio("default", ask=lambda p: next(answers)),
+                         "CABLE Output (VB-Audio Virtual Cable)")
+        self.assertEqual(A.choose_audio("Microphone (USB Camera)", ask=lambda p: ""), "Microphone (USB Camera)")
+        self.assertEqual(A.choose_audio(None, ask=lambda p: "6"), "off")
+
+    def test_virtual_cable_and_its_microphone(self):
+        self.assertEqual(A.find_cable(), "CABLE Input (VB-Audio Virtual Cable)")
+        self.assertEqual(A.cable_microphone("CABLE Input (VB-Audio Virtual Cable)"),
+                         "CABLE Output (VB-Audio Virtual Cable)")
+        self.assertEqual(A.find_cable("realtek"), "Speakers (Realtek(R) Audio)")
+        self.assertFalse(A.default_output_is("CABLE Input (VB-Audio Virtual Cable)"))
+        self.OUTS = [("Speakers (Realtek(R) Audio)", True)]
+        with self.assertRaises(A.AudioError):
+            A.find_cable()
+
+
+class StartMenuTest(unittest.TestCase):
+    """send asks for the video source, then the sound source, at every start; the answers are remembered."""
+
+    def run_send(self, argv, answers):
+        import builtins
+        import io
+        from contextlib import redirect_stdout
+        from remotecam import __main__ as M
+        from remotecam import util
+        asked = []
+        answers = iter(answers)
+
+        async def no_connection(sender):
+            return 0
+
+        saved = (builtins.input, sys.stdin, S.camera_names, A.devices, S.Sender.run, util.CONF_DIR)
+
+        class Console(io.StringIO):
+            def isatty(self):
+                return True
+
+        home = Path(tempfile.mkdtemp(prefix="remotecam-menu-"))
+        try:
+            builtins.input = lambda prompt="": (asked.append(prompt), next(answers))[1]
+            sys.stdin = Console()
+            S.camera_names = lambda: ["USB Camera", "OBS Virtual Camera"]
+            A.devices = lambda kind: [("Microphone (USB Camera)", True), ("CABLE Output (VB-Audio Virtual Cable)",
+                                                                           False)]
+            S.Sender.run = no_connection
+            util.CONF_DIR = home
+            out = io.StringIO()
+            with redirect_stdout(out):
+                M.main(["send", "127.0.0.1:9", "--password", PASSWORD] + argv)
+            path = home / "sender.json"  # saved by the menus (a connection would save it too)
+            conf = json.loads(path.read_text("utf-8")) if path.exists() else {}
+            return out.getvalue(), asked, conf
+        finally:
+            builtins.input, sys.stdin, S.camera_names, A.devices, S.Sender.run, util.CONF_DIR = saved
+
+    def test_video_then_sound_menu(self):
+        text, asked, conf = self.run_send([], ["2", "3"])  # OBS Virtual Camera, then the VB-CABLE microphone
+        self.assertEqual(len(asked), 2)
+        self.assertLess(text.index("Video sources"), text.index("Sound sources"))
+        self.assertEqual((conf["camera"], conf["audio"]), ("OBS Virtual Camera", "CABLE Output (VB-Audio Virtual Cable)"))
+        self.assertIn("OBS Virtual Camera + CABLE Output (VB-Audio Virtual Cable) -> 127.0.0.1:9", text)
+
+    def test_given_source_skips_its_menu(self):
+        text, asked, conf = self.run_send(["--camera", "test"], ["5"])  # only the sound menu: 5 = no sound
+        self.assertNotIn("Video sources", text)
+        self.assertEqual((conf["camera"], conf["audio"]), ("test", "off"))
+        text, asked, conf = self.run_send(["--no-choose"], [])
+        self.assertEqual(asked, [])
+
+
+def _play(arrivals, seconds, floor_ms=25, drift=0.0):
+    """Feed a Playout 10 ms chunks (numbered, so order and gaps show) that arrive at the given times, pull 10 ms
+    every 10 ms of the receiver's clock (sender clock = receiver clock * (1 + drift)) and return what it did."""
+    pl = A.Playout(floor_ms=floor_ms)
+    pl.reset(now=0.0)
+    levels, out, i = [], [], 0
+    for step in range(int(seconds * 100)):
+        now = step / 100
+        while i < len(arrivals) and arrivals[i] <= now:
+            pl.push(np.full(480, i % 1000 + 1, np.int16))
+            i += 1
+        out.append(pl.pull(480, now=now))
+        levels.append(pl.level_ms)
+    return pl, np.array(levels), np.concatenate(out)
+
+
+class PlayoutTest(unittest.TestCase):
+    def test_steady_sound_passes_through_untouched(self):
+        pl, levels, out = _play([k / 100 for k in range(1000)], 9)
+        self.assertEqual(pl.underruns, 0)
+        pulls = out.reshape(-1, 480)  # what each pull returned
+        chunks = pulls[pulls.any(axis=1)][1:]  # the first one fades in
+        self.assertTrue((chunks == chunks[:, :1]).all(), "sound was stretched although nothing called for it")
+        self.assertTrue((np.diff(chunks[:, 0]) == 1).all(), "chunks were lost or reordered")
+        self.assertLess(abs(levels[200:].mean() - 25), 6)
+
+    def test_jitter_grows_the_cushion_then_it_shrinks_again(self):
+        rng = np.random.default_rng(1)
+        late = rng.exponential(0.012, 3000)  # mostly a few ms late, sometimes much more
+        late[500:510] += 0.12  # one bad moment: 120 ms extra
+        arrivals = np.maximum.accumulate(np.arange(3000) / 100 + late)
+        pl, levels, out = _play(list(arrivals), 30)
+        self.assertLessEqual(pl.underruns, 6)
+        self.assertLess(levels[-500:].mean(), 120, "the delay stayed high after the network calmed down")
+
+    def test_clock_drift_doesnt_pile_up_or_run_dry(self):
+        for drift in (0.003, -0.003):  # 0.3%: far worse than real sound cards
+            with self.subTest(drift=drift):
+                arrivals = [k / 100 / (1 + drift) for k in range(13000)]
+                pl, levels, out = _play(arrivals, 120, drift=drift)
+                self.assertLessEqual(pl.underruns, 1)
+                self.assertLess(levels[-3000:].max(), 85)
+
+    def test_a_stall_then_a_burst_comes_back_down(self):
+        arrivals = [k / 100 if k < 500 or k >= 540 else 5.4 for k in range(2000)]
+        pl, levels, out = _play(arrivals, 20)
+        self.assertGreater(levels[540:560].max(), 80)
+        self.assertLess(levels[-300:].mean(), 75)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows sound check")
+class SoundCheckTest(unittest.TestCase):
+    """fix-audio.bat on a VPS: each usual reason for 'no virtual microphone' gets its own answer."""
+
+    RUNNING = [{"name": "AudioEndpointBuilder", "status": "Running", "start": "Automatic"},
+               {"name": "Audiosrv", "status": "Running", "start": "Automatic"}]
+    CABLE_OK = [{"name": "VB-Audio Virtual Cable", "status": "OK", "code": 0, "present": True}]
+    ENDPOINTS = [{"name": "CABLE Input (VB-Audio Virtual Cable)", "status": "OK", "present": True},
+                 {"name": "CABLE Output (VB-Audio Virtual Cable)", "status": "OK", "present": True}]
+
+    def check(self, state, session_in=(), session_out=(), rdp=False, admin=False, fix=False):
+        import io
+        from contextlib import redirect_stdout
+        from remotecam import check as C
+        saved = (C._sound_state, C._is_admin, C._fix_services, A.devices, A.in_remote_desktop)
+        fixed = []
+        try:
+            C._sound_state = lambda: {"services": self.RUNNING if fixed else [], "devices": [], "endpoints": [],
+                                      "store": 0, **({} if fixed else state)}
+            C._is_admin = lambda: admin
+            C._fix_services = lambda services: (fixed.append(1), (True, []))[1]
+            A.devices = lambda kind: [(n, False) for n in (session_in if kind == "in" else session_out)]
+            A.in_remote_desktop = lambda: rdp
+            C._results.clear()
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = C.run_sound(fix)
+            return out.getvalue(), code, bool(fixed)
+        finally:
+            C._sound_state, C._is_admin, C._fix_services, A.devices, A.in_remote_desktop = saved
+
+    def test_services_off(self):
+        off = [{"name": "Audiosrv", "status": "Stopped", "start": "Disabled"}]
+        text, code, fixed = self.check({"services": off})
+        self.assertIn("[FAIL] The Windows Audio services are off: Audiosrv (Stopped, Disabled)", text)
+        self.assertIn("Run fix-audio.bat", text)
+        self.assertFalse(fixed)
+        text, code, fixed = self.check({"services": off}, admin=True, fix=True)
+        self.assertTrue(fixed)
+        self.assertIn("[ OK ] Turned the Windows Audio services on", text)
+
+    def test_driver_not_installed(self):
+        text, code, _ = self.check({"services": self.RUNNING})
+        self.assertIn("[FAIL] The VB-CABLE driver isn't installed", text)
+        self.assertIn("unzip ALL of it", text)
+        self.assertEqual(code, 1)
+
+    def test_driver_error_code(self):
+        bad = [{"name": "VB-Audio Virtual Cable", "status": "Error", "code": 52, "present": True}]
+        text, _, _ = self.check({"services": self.RUNNING, "devices": bad})
+        self.assertIn("Windows can't verify its driver's signature (code 52)", text)
+
+    def test_remote_desktop_hides_the_cable(self):
+        text, _, _ = self.check({"services": self.RUNNING, "devices": self.CABLE_OK, "endpoints": self.ENDPOINTS},
+                                session_in=["Remote Audio"], session_out=["Remote Audio"], rdp=True)
+        self.assertIn("[ OK ] The VB-CABLE driver is installed and working", text)
+        self.assertIn("Remote Desktop hides them from this session", text)
+        self.assertIn("Play on remote computer", text)
+        self.assertEqual(text.count("Remote Audio\" as the microphone"), 1, "the same advice twice")
+
+    def test_no_driver_but_remote_desktop_microphone(self):
+        text, _, _ = self.check({"services": self.RUNNING}, session_in=["Remote Audio"], rdp=True)
+        self.assertIn("[FAIL] The VB-CABLE driver isn't installed", text)
+        self.assertIn("[WARN] Without VB-CABLE: Remote Desktop already brings your PC's microphone", text)
+
+    def test_all_good(self):
+        text, code, _ = self.check({"services": self.RUNNING, "devices": self.CABLE_OK, "endpoints": self.ENDPOINTS},
+                                   session_in=["CABLE Output (VB-Audio Virtual Cable)"],
+                                   session_out=["CABLE Input (VB-Audio Virtual Cable)"])
+        self.assertIn("This session has the virtual microphone \"CABLE Output (VB-Audio Virtual Cable)\"", text)
+        self.assertEqual(code, 0)
+
+
 class BackgroundTest(unittest.TestCase):
     def test_password_options_are_not_repeated_at_sign_in(self):
         from remotecam.__main__ import _without_password_options as strip
@@ -252,7 +485,115 @@ class BackgroundTest(unittest.TestCase):
         self.assertIsNone(B._process_started(2 ** 31 - 2))
 
 
+class _TimedTone(A.ToneSource):
+    """The test tone, noting when each beep starts."""
+
+    def __init__(self):
+        super().__init__()
+        self.onsets = []
+        self._was_on = False
+
+    def _deliver(self, mono):
+        on = bool(mono.any())
+        if on and not self._was_on:
+            self.onsets.append(time.perf_counter())
+        self._was_on = on
+        super()._deliver(mono)
+
+
+class SoundSink:
+    """Stands in for the virtual cable and notes when each beep comes out."""
+
+    device = "Fake Microphone"
+
+    def __init__(self):
+        self.onsets, self.samples = [], []
+        self._was_on = False
+
+    def __call__(self, pcm):
+        on = np.abs(pcm.astype(int)).max() > 2000
+        if on and not self._was_on:
+            self.onsets.append(time.perf_counter())
+        self._was_on = on
+        self.samples.append(pcm)
+        del self.samples[:-300]
+
+
 class StreamTest(unittest.TestCase):
+    def test_sound_reaches_the_virtual_microphone_with_the_picture(self):
+        async def run():
+            vcam = VirtualCamera(640, 360, 30, sink=lambda w, h, fps: FakeSink(w, h, fps))
+            vcam.start()
+            mic = SoundSink()
+            out = A.AudioOutput(sink=mic)
+            out.start()
+            key = P.derive_key(PASSWORD, SALT, P.ITERATIONS)
+            receiver = Receiver(vcam, key, SALT, P.ITERATIONS, port=0, bind="127.0.0.1", sound=out)
+            port = await receiver.start()
+            serve = asyncio.ensure_future(receiver.serve())
+            tone = _TimedTone()
+            sender = S.Sender("127.0.0.1", port, PASSWORD, S.TestPatternSource(), sound=tone)
+            task = asyncio.ensure_future(sender.run())
+            await asyncio.sleep(6)
+            self.assertIsNotNone(vcam.frame, "no picture reached the virtual camera")
+            self.assertGreaterEqual(len(mic.onsets), 3, "no beeps reached the virtual microphone")
+            # Each beep that came out matches the beep that went in shortly before it.
+            delays = []
+            for t_out in mic.onsets[1:]:
+                before = [t for t in tone.onsets if t <= t_out]
+                delays.append(t_out - before[-1])
+            print(f"\n    sound delay on localhost: {', '.join(f'{d * 1000:.0f}' for d in delays)} ms "
+                  f"(safety margin 25 ms), underruns {out.playout.underruns}")
+            self.assertLess(max(delays), 0.2)
+            heard = np.concatenate(mic.samples[-100:]).astype(float)
+            spectrum = np.abs(np.fft.rfft(heard))
+            self.assertAlmostEqual(np.argmax(spectrum) * 48000 / len(heard), 880, delta=20)
+
+            # The sender leaves: the virtual microphone goes quiet.
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            tone.stop()
+            await asyncio.sleep(1.0)
+            self.assertFalse(np.concatenate(mic.samples[-20:]).any(), "sound kept playing after the sender left")
+            serve.cancel()
+            try:
+                await serve
+            except asyncio.CancelledError:
+                pass
+            out.stop()
+            vcam.stop()
+            await asyncio.sleep(0.2)
+
+        asyncio.run(run())
+
+    def test_sender_with_sound_to_a_receiver_without_a_virtual_microphone(self):
+        async def run():
+            vcam = VirtualCamera(640, 360, 30, sink=lambda w, h, fps: FakeSink(w, h, fps))
+            vcam.start()
+            key = P.derive_key(PASSWORD, SALT, P.ITERATIONS)
+            receiver = Receiver(vcam, key, SALT, P.ITERATIONS, port=0, bind="127.0.0.1")
+            port = await receiver.start()
+            serve = asyncio.ensure_future(receiver.serve())
+            tone = A.ToneSource()
+            task = asyncio.ensure_future(S.Sender("127.0.0.1", port, PASSWORD, S.TestPatternSource(),
+                                                  sound=tone).run())
+            await asyncio.sleep(3)
+            self.assertIsNotNone(vcam.frame, "the picture should still work")
+            self.assertFalse(tone.running, "the sender shouldn't record sound nobody can hear")
+            for t in (task, serve):
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            vcam.stop()
+            await asyncio.sleep(0.2)
+
+        asyncio.run(run())
+
     def test_sender_to_virtual_camera(self):
         sinks = []
 

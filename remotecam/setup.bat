@@ -1,5 +1,5 @@
 @echo off
-rem RemoteCam setup: creates .venv and installs the dependencies (about 150 MB).
+rem RemoteCam setup: creates .venv and installs the dependencies (about 150 MB). Safe to run again.
 setlocal
 cd /d "%~dp0"
 set "PY=python"
@@ -18,7 +18,7 @@ if not exist .venv\Scripts\python.exe (
 set "VPY=.venv\Scripts\python.exe"
 %VPY% -m pip install --upgrade pip || goto :fail
 %VPY% -m pip install -r requirements.txt || goto :fail
-echo ok> .venv\installed.txt
+copy /y requirements.txt .venv\installed.txt >nul
 echo.
 echo Setup complete.
 exit /b 0

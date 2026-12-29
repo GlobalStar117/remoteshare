@@ -2,6 +2,8 @@
 
 Meeting apps (Zoom, Teams, Meet in a browser, ...) see the virtual camera as an ordinary webcam. It is fed at a steady
 frame rate whether or not a sender is connected; without one it shows black, or the test pattern with --test.
+The sender's sound, if it sends any, is played into a virtual audio cable (audio.py), which meeting apps see as a
+microphone.
 """
 import asyncio
 import json
@@ -15,6 +17,7 @@ import av
 import numpy as np
 
 from . import __version__
+from . import audio as A
 from . import protocol as P
 from .util import describe, log, status, test_pattern
 
@@ -193,8 +196,11 @@ class _Session:
 
 
 class Receiver:
-    def __init__(self, vcam, key, salt, iterations, port=P.DEFAULT_PORT, bind=None):
+    def __init__(self, vcam, key, salt, iterations, port=P.DEFAULT_PORT, bind=None, sound=None,
+                 no_sound_reason="it has no virtual audio cable"):
         self.vcam = vcam
+        self.sound = sound  # an audio.AudioOutput, or None when this VPS has no virtual microphone
+        self.no_sound_reason = no_sound_reason  # told to the sender when sound is None
         self.key, self.salt, self.iterations = key, salt, iterations
         self.port, self.bind = port, bind
         self.current = None
@@ -258,16 +264,22 @@ class Receiver:
             if self.current is session:
                 self.current = None
                 self.vcam.clear()
+                if self.sound:
+                    self.sound.playout.reset()  # silence
             ch.close()
 
     async def _stream(self, s):
         loop = asyncio.get_running_loop()
         ch, vcam = s.ch, self.vcam
+        out = self.sound
+        audio = {"device": out.device, "microphone": out.microphone} if out else None
         ch.send(P.HELLO, json.dumps({"width": vcam.width, "height": vcam.height, "fps": vcam.fps,
-                                     "device": vcam.device, "version": __version__}).encode())
+                                     "device": vcam.device, "version": __version__, "audio": audio,
+                                     "no_audio": None if out else self.no_sound_reason}).encode())
         await ch.drain()
         log(f"Sender connected from {s.ip}.")
         decoder = H264Decoder(vcam.width, vcam.height, vcam.pix_fmt)
+        sound_decoder = None
         rep_start, rep_frames, rep_bytes = time.perf_counter(), 0, 0
         while not s.replaced:
             mtype, body = await asyncio.wait_for(ch.recv(), 10)
@@ -281,16 +293,29 @@ class Receiver:
                 rep_bytes += len(body)
                 ch.send(P.ACK, body[:4])
                 await asyncio.wait_for(ch.drain(), 10)
+            elif mtype == P.AUDIO and len(body) > 4:
+                if sound_decoder is not None:
+                    pcm = sound_decoder.decode(body[4:])  # about 0.05 ms: no need for another thread
+                    if pcm is not None and not s.replaced:
+                        out.playout.push(pcm)
+                rep_bytes += len(body)
             elif mtype == P.PING:
                 ch.send(P.PONG, body)
             elif mtype == P.INFO:
                 info = json.loads(body)
                 size = "x".join(str(v) for v in info.get("size") or ())
+                sound = info.get("audio")
                 log(f"Sender: {info.get('camera')}, {size} {info.get('mode', '')}, {info.get('encoder', '')}, "
-                    f"up to {info.get('kbps')} kbit/s.")
+                    f"up to {info.get('kbps')} kbit/s" +
+                    (f"; sound from {sound.get('source')}." if sound and out else "; no sound."))
+                if sound and out:
+                    sound_decoder = A.OpusDecoder(bytes.fromhex(sound.get("extradata") or ""))
+                    out.playout.set_floor(int(sound.get("buffer_ms", 25)))
+                    out.playout.reset()
             now = time.perf_counter()
             if now - rep_start >= 1:
                 span = now - rep_start
+                buffered = f"  sound buffer {out.playout.level_ms:3.0f} ms" if sound_decoder else ""
                 status(f"Receiving from {s.ip}  {rep_frames / span:4.1f} fps  "
-                       f"{rep_bytes * 8 / span / 1e6:4.2f} Mbit/s")
+                       f"{rep_bytes * 8 / span / 1e6:4.2f} Mbit/s{buffered}")
                 rep_start, rep_frames, rep_bytes = now, 0, 0

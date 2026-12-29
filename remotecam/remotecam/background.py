@@ -216,14 +216,24 @@ def start(receiver_args, autostart=True):
     lines = _tail(LOG, offset, 40)
     conf = load_conf("receiver")
     if state == "running" and running_pid():
-        device = next((l.split(":", 1)[1].strip() for l in lines if "Virtual camera:" in l), "")
+        def field(name):
+            return next((l.split(":", 1)[1].strip() for l in lines if l.strip().startswith(name + ":")), "")
+
+        device, mic = field("Virtual camera"), field("Virtual microphone")
         print("The RemoteCam receiver is running in the background (no window).")
         if device:
-            print(f"  Virtual camera:  {device}")
-        print(f"  Password:        {conf.get('password', '(see receive-background-status.bat)')}")
+            print(f"  Virtual camera:      {device}")
+        if mic:
+            print(f"  Virtual microphone:  {mic}")
+        print(f"  Password:            {conf.get('password', '(see receive-background-status.bat)')}")
         print(f"  Starts by itself when you sign in to Windows: {'yes' if autostart else 'no'}")
-        print(f"  Log:             {LOG}")
-        print("Stop it with receive-background-stop.bat. In Meet, choose \"OBS Virtual Camera\".")
+        print(f"  Log:                 {LOG}")
+        problem = [l for l in lines if l.startswith("No virtual microphone:")]
+        if problem:
+            i = lines.index(problem[0])
+            print("\n" + "\n".join(lines[i:i + 8]).split("The camera works without it.")[0].rstrip())
+        print("\nStop it with receive-background-stop.bat. In Meet, choose the camera \"OBS Virtual Camera\""
+              + (f" and the microphone \"{mic}\"." if mic and not mic.startswith(("none", "off")) else "."))
         return 0
     if state == "problem":
         print("The background receiver started but can't open the camera or the port yet:\n")

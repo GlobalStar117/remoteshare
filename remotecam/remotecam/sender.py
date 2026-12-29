@@ -3,6 +3,9 @@
 Latency stays low on a slow link because nothing is queued: the receiver acknowledges every frame once it is on the
 virtual camera, and when acknowledgements fall behind the sender skips the next camera frame instead of sending it
 late. If it keeps skipping, it lowers the bitrate, then raises it again once the link has been calm for a while.
+
+Sound (see audio.py) goes over the same connection in 10 ms Opus packets. It is never skipped: at 48-96 kbit/s it is
+small next to the picture, which makes room for it.
 """
 import asyncio
 import json
@@ -17,10 +20,12 @@ from fractions import Fraction
 import av
 import numpy as np
 
+from . import audio as A
 from . import protocol as P
-from .util import describe, log, status, test_pattern
+from .util import describe, log, menu, status, test_pattern
 
 MIN_KBPS = 300
+SOUND_BUDGET = 0.15  # most queueing (s) the picture may cause while sound shares the connection
 _VIRTUAL_HINTS = ("virtual", "obs ", "unity video", "snap camera", "xsplit", "manycam")
 
 
@@ -90,7 +95,7 @@ def list_cameras():
         print("  No camera found.")
 
 
-def choose_source(current, ask=input):
+def choose_source(current, ask=None):
     """Show the video sources as a numbered menu and return the chosen one (a camera name, a number where names
     aren't available, or 'test'). Enter keeps the current one."""
     names = camera_names()
@@ -102,20 +107,12 @@ def choose_source(current, ask=input):
         _, now = resolve_camera(current)
     except SystemExit:
         now = current or "none"
-    print("\nVideo sources on this computer:")
-    for i, (_, label) in enumerate(entries, 1):
-        note = _source_note(label)
-        print(f"  {i}. {label}" + (f"   ({note})" if note else ""))
-    print(f"\nNow using: {now}")
-    while True:
-        answer = ask("Choose a number (Enter keeps the current one): ").strip()
-        if not answer:
-            return current
-        if answer.isdigit() and 1 <= int(answer) <= len(entries):
-            spec, label = entries[int(answer) - 1]
-            print(f"Video source: {label.split(' (')[0]}")
-            return spec
-        print(f"Type a number from 1 to {len(entries)}.")
+    picked = menu("Video sources on this computer", [(v, label, _source_note(label)) for v, label in entries], now,
+                  ask)
+    if picked is None:
+        return current
+    print(f"Video source: {picked[1].split(' (')[0]}")
+    return picked[0]
 
 
 def resolve_camera(spec):
@@ -387,13 +384,19 @@ def pick_encoder(choice, width, height, fps, kbps, mode):
 class Stream:
     """One connection's worth of streaming: pacing, congestion control, bitrate adaptation, stats."""
 
-    def __init__(self, ch, camera, size, fps, kbps, mode, encoder, mirror):
+    def __init__(self, ch, camera, size, fps, kbps, mode, encoder, mirror, sound=None, sound_kbps=64):
         self.ch, self.camera = ch, camera
+        self.sound = sound  # an audio source, or None for picture only
+        self.sound_enc = A.OpusEncoder(sound_kbps) if sound else None
+        self.sound_seq = self.sound_dropped = 0
+        self.loop = None
+        self.closed = False
         self.width, self.height = size
         self.fps = fps
         self.target_kbps = self.kbps = kbps
         self.mode, self.kind, self.mirror = mode, encoder, mirror
-        self.budget = MODES[mode]["budget"]
+        # Sound waits in the same queue as the picture, so with sound on the picture may not queue for long.
+        self.budget = min(MODES[mode]["budget"], SOUND_BUDGET) if sound else MODES[mode]["budget"]
         self.inflight = OrderedDict()  # seq -> time sent
         self.rtts = deque()  # (time, rtt)
         self.last_heard = time.perf_counter()
@@ -406,10 +409,17 @@ class Stream:
         self.skipped_total = 0
 
     async def run(self):
+        self.loop = asyncio.get_running_loop()
         reader = asyncio.ensure_future(self._read())
+        if self.sound:
+            self.sound.sink = self._on_sound
+            self.sound.start()
         try:
             await self._send_loop(reader)
         finally:
+            self.closed = True
+            if self.sound and self.sound.sink == self._on_sound:
+                self.sound.sink = None
             reader.cancel()
             try:
                 await reader
@@ -437,6 +447,29 @@ class Stream:
                 except ValueError:
                     reason = ""
                 raise Replaced(reason or "another sender took over")
+
+    def _on_sound(self, pcm):
+        """Called by the sound source's thread with each 10 ms of sound: encode it there, send it from the loop."""
+        if self.closed:
+            return
+        try:
+            packets = self.sound_enc.encode(pcm)
+            self.loop.call_soon_threadsafe(self._send_sound, packets)
+        except RuntimeError:
+            pass  # the event loop has already closed
+
+    def _send_sound(self, packets):
+        if self.closed:
+            return
+        transport = self.ch.writer.transport
+        if transport is None or transport.is_closing():
+            return
+        if transport.get_write_buffer_size() > 512 * 1024:
+            self.sound_dropped += 1  # the connection is stuck; old sound is worse than none
+            return
+        for data in packets:
+            self.sound_seq = (self.sound_seq + 1) & 0xFFFFFFFF
+            self.ch.send(P.AUDIO, struct.pack(">I", self.sound_seq) + data)
 
     def _base_rtt(self, now):
         while self.rtts and now - self.rtts[0][0] > 30:
@@ -488,8 +521,12 @@ class Stream:
         fps = self.rep_frames / span
         mbps = self.rep_bytes * 8 / span / 1e6
         rtt = self._base_rtt(now) * 1000 if self.rtts else 0
+        sound = ""
+        if self.sound:
+            db = self.sound.peak_db()
+            sound = "  sound silent" if db is None else f"  sound {db:3.0f} dB"
         status(f"Live {self.width}x{self.height} {fps:4.1f} fps {mbps:4.2f} Mbit/s  delay {rtt:3.0f} ms  "
-               f"{self.kbps} kbit/s  skipped {self.skipped_total}")
+               f"{self.kbps} kbit/s  skipped {self.skipped_total}{sound}")
         self.rep_start, self.rep_frames, self.rep_bytes = now, 0, 0
 
     async def _send_loop(self, reader):
@@ -545,7 +582,7 @@ def send_size(width, height, scale):
 
 class Sender:
     def __init__(self, host, port, password, camera, kbps=None, mode="balanced", encoder="auto", scale=1.0,
-                 mirror=False, on_connected=None):
+                 mirror=False, on_connected=None, sound=None, sound_kbps=None):
         if mode not in MODES:
             raise ValueError(f"mode must be one of {', '.join(MODES)}")
         if encoder != "auto" and encoder not in ENCODERS:
@@ -554,6 +591,9 @@ class Sender:
         self.camera, self.kbps, self.mirror = camera, kbps, mirror
         self.mode, self.encoder, self.scale = mode, encoder, scale
         self.on_connected = on_connected
+        self.sound = sound
+        self.sound_kbps = sound_kbps or A.MODES[mode]["kbps"]
+        self._told_no_sound = False
         self.key_cache = {}
         self.connected = False
         self._picked = {}  # (w, h, fps) -> encoder kind
@@ -571,11 +611,11 @@ class Sender:
                     await asyncio.sleep(60)
                     continue
                 log(f"Sign-in failed: {e}.")
-                self.camera.stop()
+                self._stop_sources()
                 return 2
             except Replaced as e:
                 log(f"Stopped: {e}.")
-                self.camera.stop()
+                self._stop_sources()
                 return 0
             except P.ProtocolError as e:
                 log(f"Connection failed: {e}.")
@@ -588,10 +628,16 @@ class Sender:
             if self.connected:
                 backoff, down_since = 1.0, None
             down_since = down_since or now
-            if self.camera.running and now - down_since > 20:
-                self.camera.stop()  # don't keep the camera light on while nothing is being sent
+            if now - down_since > 20:
+                self._stop_sources()  # don't keep the camera light (or the microphone) on while nothing is sent
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 10.0)
+
+    def _stop_sources(self):
+        if self.camera.running:
+            self.camera.stop()
+        if self.sound and self.sound.running:
+            self.sound.stop()
 
     async def _session(self):
         reader, writer = await asyncio.wait_for(asyncio.open_connection(self.host, self.port), 10)
@@ -614,11 +660,26 @@ class Sender:
             log(f"Connected to {self.host}: camera \"{hello.get('device')}\" {w}x{h} at {fps} fps.")
             log(f"Sending {size[0]}x{size[1]}, mode {self.mode}, encoder {ENCODER_NAMES[kind]}, "
                 f"up to {kbps} kbit/s.")
+            remote_mic = (hello.get("audio") or {}).get("microphone")
+            sound = self.sound if remote_mic else None
+            if self.sound and not remote_mic and not self._told_no_sound:
+                reason = hello.get("no_audio") or "its receiver is older than version 1.2"
+                hint = (" Install VB-CABLE there (check-camera.bat on the VPS says how), then restart the receiver."
+                        if "cable" in reason else "")
+                log(f"The VPS has no virtual microphone ({reason}), so only the picture is sent.{hint}")
+                self._told_no_sound = True
             if self.on_connected:
                 self.on_connected()
-            ch.send(P.INFO, json.dumps({"camera": self.camera.label, "kbps": kbps, "mode": self.mode,
-                                        "encoder": ENCODER_NAMES[kind], "size": list(size)}).encode())
+            stream = Stream(ch, self.camera, size, fps, kbps, self.mode, kind, self.mirror, sound, self.sound_kbps)
+            info = {"camera": self.camera.label, "kbps": kbps, "mode": self.mode, "encoder": ENCODER_NAMES[kind],
+                    "size": list(size)}
+            if sound:
+                log(f"Sound: {sound.label} -> \"{remote_mic}\" on the VPS, {self.sound_kbps} kbit/s.")
+                info["audio"] = {"source": sound.label, "kbps": self.sound_kbps,
+                                 "buffer_ms": A.MODES[self.mode]["buffer_ms"],
+                                 "extradata": stream.sound_enc.extradata.hex()}
+            ch.send(P.INFO, json.dumps(info).encode())
             self.camera.start(size[0], size[1], fps)
-            await Stream(ch, self.camera, size, fps, kbps, self.mode, kind, self.mirror).run()
+            await stream.run()
         finally:
             writer.close()
