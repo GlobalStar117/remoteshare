@@ -748,6 +748,24 @@ def main():
                         print(f"      hwnd=0x{c['hwnd']:08X}  {c['size'][0]}x{c['size'][1]}  "
                               f"{wda_str}  {','.join(flags) or '-'}  "
                               f"cls={c['class_name'][:30]}  |  {c['title'][:30]}")
+                        # Try PrintWindow on children (WDA=0 means no protection)
+                        if c['size'][0] > 50 and c['size'][1] > 50 and not c['affinity']:
+                            for fn, fv in [("PW_FULL", 0x02), ("PW_CLIENT", 0x01)]:
+                                img, err = printwindow_capture(c['hwnd'], fv)
+                                if err:
+                                    print(f"        {fn}: FAIL - {err}")
+                                else:
+                                    print(f"        {fn}: {img['width']}x{img['height']}  "
+                                          f"non-black={img['non_black_pct']}%  non-white={img['non_white_pct']}%  "
+                                          f"unique={img['unique_colors']}")
+                                    if img['unique_colors'] > 10:
+                                        save_dir = os.path.dirname(os.path.abspath(__file__))
+                                        cls = c['class_name'].replace(' ', '_')[:20]
+                                        png_path = os.path.join(save_dir, f"pw_{fn}_{cls}_0x{c['hwnd']:08X}.png")
+                                        ok, msg = printwindow_save(c['hwnd'], fv, png_path)
+                                        if ok:
+                                            print(f"        >>> SAVED: {png_path}")
+
                         # Try DWM capture on interesting children
                         if c['size'][0] > 50 and c['size'][1] > 50:
                             info, err = dwm_capture(c['hwnd'], device_ptr, context_ptr)
