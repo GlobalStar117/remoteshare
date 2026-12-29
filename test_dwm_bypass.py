@@ -373,6 +373,172 @@ def dwm_capture_save(hwnd, device_ptr, context_ptr, path):
         if shared_texture:
             com_release(shared_texture)
 
+# ==================== PrintWindow Capture ====================
+def printwindow_capture(hwnd, flags=0x02):
+    try:
+        rect = wintypes.RECT()
+        if flags == 0x01:
+            user32.GetClientRect(hwnd, ctypes.byref(rect))
+        else:
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            rect.right -= rect.left
+            rect.bottom -= rect.top
+            rect.left = 0
+            rect.top = 0
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w <= 0 or h <= 0:
+            return None, f"Window size invalid: {w}x{h}"
+
+        hwnd_dc = user32.GetWindowDC(hwnd)
+        if not hwnd_dc:
+            hwnd_dc = user32.GetDC(hwnd)
+        if not hwnd_dc:
+            return None, "GetDC failed"
+        try:
+            from ctypes import windll
+            mem_dc = windll.gdi32.CreateCompatibleDC(hwnd_dc)
+            bitmap = windll.gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
+            old = windll.gdi32.SelectObject(mem_dc, bitmap)
+
+            result = user32.PrintWindow(hwnd, mem_dc, flags)
+
+            bmi = BITMAPINFO()
+            ctypes.memset(ctypes.byref(bmi), 0, ctypes.sizeof(BITMAPINFO))
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = w
+            bmi.bmiHeader.biHeight = -h
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0
+
+            buf = ctypes.create_string_buffer(w * h * 4)
+            windll.gdi32.GetDIBits(mem_dc, bitmap, 0, h, buf, ctypes.byref(bmi), 0)
+
+            data = buf.raw
+            total = w * h
+            non_black = 0
+            non_white = 0
+            unique = set()
+            samples = []
+            for y in range(h):
+                for x in range(w):
+                    off = (y * w + x) * 4
+                    b, g, r, a = data[off], data[off+1], data[off+2], data[off+3]
+                    if b > 0 or g > 0 or r > 0:
+                        non_black += 1
+                    if b < 255 or g < 255 or r < 255:
+                        non_white += 1
+                    if len(unique) < 200:
+                        unique.add((r, g, b))
+                    if len(samples) < 5 and y % (h // 5 + 1) == 0 and x == w // 2:
+                        samples.append((x, y, r, g, b, a))
+
+            windll.gdi32.SelectObject(mem_dc, old)
+            windll.gdi32.DeleteObject(bitmap)
+            windll.gdi32.DeleteDC(mem_dc)
+
+            return {
+                "width": w, "height": h,
+                "non_black_pct": round(non_black / total * 100, 1) if total else 0,
+                "non_white_pct": round(non_white / total * 100, 1) if total else 0,
+                "unique_colors": len(unique),
+                "printwindow_ok": bool(result),
+                "samples": samples,
+            }, None
+        finally:
+            user32.ReleaseDC(hwnd, hwnd_dc)
+    except Exception as e:
+        return None, str(e)
+
+
+def printwindow_save(hwnd, flags, path):
+    try:
+        rect = wintypes.RECT()
+        if flags == 0x01:
+            user32.GetClientRect(hwnd, ctypes.byref(rect))
+        else:
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            rect.right -= rect.left
+            rect.bottom -= rect.top
+            rect.left = 0
+            rect.top = 0
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w <= 0 or h <= 0:
+            return False, "bad size"
+
+        hwnd_dc = user32.GetWindowDC(hwnd)
+        if not hwnd_dc:
+            hwnd_dc = user32.GetDC(hwnd)
+        try:
+            from ctypes import windll
+            mem_dc = windll.gdi32.CreateCompatibleDC(hwnd_dc)
+            bitmap = windll.gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
+            old = windll.gdi32.SelectObject(mem_dc, bitmap)
+            user32.PrintWindow(hwnd, mem_dc, flags)
+
+            bmi = BITMAPINFO()
+            ctypes.memset(ctypes.byref(bmi), 0, ctypes.sizeof(BITMAPINFO))
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = w
+            bmi.bmiHeader.biHeight = -h
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+
+            buf = ctypes.create_string_buffer(w * h * 4)
+            windll.gdi32.GetDIBits(mem_dc, bitmap, 0, h, buf, ctypes.byref(bmi), 0)
+
+            from PIL import Image
+            img = Image.frombuffer("RGBA", (w, h), buf.raw, "raw", "BGRA", 0, 1)
+            img.save(path)
+
+            windll.gdi32.SelectObject(mem_dc, old)
+            windll.gdi32.DeleteObject(bitmap)
+            windll.gdi32.DeleteDC(mem_dc)
+            return True, path
+        finally:
+            user32.ReleaseDC(hwnd, hwnd_dc)
+    except Exception as e:
+        return False, str(e)
+
+
+# ==================== Child Window Enumeration ====================
+def enum_child_windows(parent_hwnd):
+    children = []
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, lparam):
+        length = _GetWindowTextLengthW(hwnd)
+        title = ""
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            _GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value
+        class_buf = ctypes.create_unicode_buffer(256)
+        _GetClassNameW(hwnd, class_buf, 256)
+        pid = wintypes.DWORD(0)
+        _GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        rect = wintypes.RECT()
+        _GetWindowRect(hwnd, ctypes.byref(rect))
+        affinity = get_affinity(hwnd)
+        ex_style = user32.GetWindowLongW(hwnd, -20)
+        children.append({
+            "hwnd": hwnd,
+            "title": title,
+            "class_name": class_buf.value,
+            "pid": pid.value,
+            "affinity": affinity,
+            "visible": bool(_IsWindowVisible(hwnd)),
+            "rect": (rect.left, rect.top, rect.right, rect.bottom),
+            "size": (rect.right - rect.left, rect.bottom - rect.top),
+            "ex_style": ex_style,
+            "noredirbitmap": bool(ex_style & 0x00200000),
+        })
+        return True
+    user32.EnumChildWindows(parent_hwnd, _cb, 0)
+    return children
+
+
 # ==================== Window Enumeration ====================
 def get_process_name(pid):
     hProcess = _OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -520,21 +686,63 @@ def main():
                     else:
                         print(f"    Save failed: {msg}")
 
-        # Step 5: Also test on some NOREDIR windows
-        if noredir:
-            print("\n[5] Testing DwmGetDxSharedSurface on NOREDIRECTIONBITMAP windows...")
-            for w in noredir[:3]:
+        # Step 5: Test PrintWindow on protected windows
+        if protected:
+            print("\n[5] Testing PrintWindow on protected windows...")
+            for w in protected:
                 hwnd = w["hwnd"]
                 print(f"\n    --- hwnd=0x{hwnd:08X} ({w['process_name']}) ---")
-                info, err = dwm_capture(hwnd, device_ptr, context_ptr)
-                if err:
-                    print(f"    FAIL - {err}")
-                else:
-                    print(f"    Surface: {info['width']}x{info['height']}  "
-                          f"Non-black: {info['non_black_pct']}%")
+                if w["minimized"]:
+                    print("    SKIP - minimized")
+                    continue
+                for flag_name, flag_val in [("PW_RENDERFULLCONTENT", 0x02), ("PW_CLIENTONLY", 0x01), ("PW_DEFAULT", 0x00)]:
+                    img, err = printwindow_capture(hwnd, flag_val)
+                    if err:
+                        print(f"    {flag_name}: FAIL - {err}")
+                    else:
+                        print(f"    {flag_name}: {img['width']}x{img['height']}  "
+                              f"non-black={img['non_black_pct']}%  non-white={img['non_white_pct']}%  "
+                              f"unique={img['unique_colors']}")
+                        if img['unique_colors'] > 10:
+                            save_dir = os.path.dirname(os.path.abspath(__file__))
+                            png_path = os.path.join(save_dir, f"pw_{flag_name}_0x{hwnd:08X}.png")
+                            ok, msg = printwindow_save(hwnd, flag_val, png_path)
+                            if ok:
+                                print(f"      Saved: {png_path}")
 
-        # Step 6: Test on a normal visible window to verify the API works at all
-        print("\n[6] Testing on a normal (unprotected) window for comparison...")
+        # Step 6: Enumerate child windows of protected windows
+        if protected:
+            print("\n[6] Enumerating child windows of protected windows...")
+            for w in protected:
+                hwnd = w["hwnd"]
+                print(f"\n    --- Parent hwnd=0x{hwnd:08X} ({w['process_name']}) ---")
+                children = enum_child_windows(hwnd)
+                if not children:
+                    print("    No child windows found")
+                else:
+                    print(f"    Found {len(children)} child window(s):")
+                    for c in children:
+                        wda_str = f"WDA=0x{c['affinity']:02X}" if c['affinity'] else "WDA=0"
+                        flags = []
+                        if c['noredirbitmap']:
+                            flags.append("NOREDIR")
+                        if c['visible']:
+                            flags.append("VIS")
+                        print(f"      hwnd=0x{c['hwnd']:08X}  {c['size'][0]}x{c['size'][1]}  "
+                              f"{wda_str}  {','.join(flags) or '-'}  "
+                              f"cls={c['class_name'][:30]}  |  {c['title'][:30]}")
+                        # Try DWM capture on interesting children
+                        if c['size'][0] > 50 and c['size'][1] > 50:
+                            info, err = dwm_capture(c['hwnd'], device_ptr, context_ptr)
+                            if err:
+                                print(f"        DWM: FAIL - {err}")
+                            else:
+                                print(f"        DWM: {info['width']}x{info['height']}  "
+                                      f"non-black={info['non_black_pct']}%  non-white={info['non_white_pct']}%  "
+                                      f"unique={info['unique_colors']}")
+
+        # Step 7: Test on a normal visible window to verify the API works at all
+        print("\n[7] Testing DWM capture on a normal (unprotected) window for comparison...")
         normal = [w for w in windows if not w["protected"] and not w["noredirbitmap"]
                   and w["visible"] and w["size"][0] > 100 and w["size"][1] > 100
                   and not w["minimized"]]
@@ -547,7 +755,8 @@ def main():
                 print(f"    FAIL - {err}")
             else:
                 print(f"    Surface: {info['width']}x{info['height']}  "
-                      f"Non-black: {info['non_black_pct']}%")
+                      f"Non-black: {info['non_black_pct']}%  Non-white: {info['non_white_pct']}%  "
+                      f"Unique: {info['unique_colors']}")
 
     finally:
         com_release(context_ptr)
