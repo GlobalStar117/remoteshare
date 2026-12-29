@@ -917,9 +917,42 @@ if IS_WIN:
         _k32.GetModuleHandleW("user32.dll"), b"SetWindowDisplayAffinity")
     _my_pid = os.getpid()
 
-    _reveal_skip_pids = set()   # PIDs to skip (own children, failed permanently)
-    _reveal_fallback = []       # [(hwnd, rect), ...] windows needing PrintWindow
-    _reveal_scanned = 0.0
+    _gdi32 = _ct.WinDLL("gdi32", use_last_error=True)
+    _gdi32.CreateCompatibleDC.argtypes = [_wt.HDC]
+    _gdi32.CreateCompatibleDC.restype = _wt.HDC
+    _gdi32.CreateCompatibleBitmap.argtypes = [_wt.HDC, _ct.c_int, _ct.c_int]
+    _gdi32.CreateCompatibleBitmap.restype = _wt.HBITMAP
+    _gdi32.SelectObject.argtypes = [_wt.HDC, _wt.HGDIOBJ]
+    _gdi32.SelectObject.restype = _wt.HGDIOBJ
+    _gdi32.BitBlt.argtypes = [_wt.HDC, _ct.c_int, _ct.c_int, _ct.c_int,
+                               _ct.c_int, _wt.HDC, _ct.c_int, _ct.c_int, _wt.DWORD]
+    _gdi32.BitBlt.restype = _wt.BOOL
+    _gdi32.GetDIBits.argtypes = [_wt.HDC, _wt.HBITMAP, _ct.c_uint, _ct.c_uint,
+                                  _ct.c_void_p, _ct.c_void_p, _ct.c_uint]
+    _gdi32.GetDIBits.restype = _ct.c_int
+    _gdi32.DeleteObject.argtypes = [_wt.HGDIOBJ]
+    _gdi32.DeleteObject.restype = _wt.BOOL
+    _gdi32.DeleteDC.argtypes = [_wt.HDC]
+    _gdi32.DeleteDC.restype = _wt.BOOL
+    _u32.GetDC.argtypes = [_wt.HWND]
+    _u32.GetDC.restype = _wt.HDC
+    _u32.ReleaseDC.argtypes = [_wt.HWND, _wt.HDC]
+    _u32.ReleaseDC.restype = _ct.c_int
+    _u32.GetWindowRect.argtypes = [_wt.HWND, _ct.POINTER(_wt.RECT)]
+    _u32.GetWindowRect.restype = _wt.BOOL
+    _SRCCOPY = 0x00CC0020
+
+    class _BITMAPINFOHEADER(_ct.Structure):
+        _fields_ = [("biSize", _wt.DWORD), ("biWidth", _ct.c_long),
+                     ("biHeight", _ct.c_long), ("biPlanes", _wt.WORD),
+                     ("biBitCount", _wt.WORD), ("biCompression", _wt.DWORD),
+                     ("biSizeImage", _wt.DWORD), ("biXPelsPerMeter", _ct.c_long),
+                     ("biYPelsPerMeter", _ct.c_long), ("biClrUsed", _wt.DWORD),
+                     ("biClrImportant", _wt.DWORD)]
+
+    _reveal_skip_pids = set()
+    _reveal_cache = {}          # hwnd -> (screen_x, screen_y, w, h, bgra_ndarray)
+    _reveal_cache_lock = threading.Lock()
 
     def _reveal_is_child(pid):
         """Check if pid is a child of our process (e.g. the chat window)."""
@@ -972,8 +1005,8 @@ if IS_WIN:
     _k32.Thread32Next.argtypes = [_wt.HANDLE, _ct.c_void_p]
     _k32.Thread32Next.restype = _wt.BOOL
 
-    def _reveal_inject(hwnd, pid):
-        """Inject SetWindowDisplayAffinity(hwnd, WDA_NONE) into the target.
+    def _reveal_inject(hwnd, pid, wda=0):
+        """Inject SetWindowDisplayAffinity(hwnd, wda) into the target.
         Tries: NtCreateThreadEx → CreateRemoteThread → QueueUserAPC."""
         if not _swa_addr or pid == _my_pid or pid <= 4:
             return False
@@ -997,7 +1030,10 @@ if IS_WIN:
             code = bytearray()
             code += b"\x48\x83\xEC\x28"                        # sub rsp, 0x28
             code += b"\x48\xB9" + _struct.pack("<Q", hwnd)     # mov rcx, <hwnd>
-            code += b"\x31\xD2"                                 # xor edx, edx
+            if wda == 0:
+                code += b"\x31\xD2"                             # xor edx, edx
+            else:
+                code += b"\xBA" + _struct.pack("<I", wda)       # mov edx, <wda>
             code += b"\x48\xB8" + _struct.pack("<Q", _swa_addr)  # mov rax, <addr>
             code += b"\xFF\xD0"                                 # call rax
             code += b"\x48\x83\xC4\x28"                        # add rsp, 0x28
@@ -1042,7 +1078,10 @@ if IS_WIN:
                 if not ht:
                     apc_code = bytearray()
                     apc_code += b"\x48\x83\xEC\x28"                          # sub rsp, 0x28
-                    apc_code += b"\x31\xD2"                                   # xor edx, edx
+                    if wda == 0:
+                        apc_code += b"\x31\xD2"                               # xor edx, edx
+                    else:
+                        apc_code += b"\xBA" + _struct.pack("<I", wda)         # mov edx, <wda>
                     apc_code += b"\x48\xB8" + _struct.pack("<Q", _swa_addr)   # mov rax, <addr>
                     apc_code += b"\xFF\xD0"                                   # call rax
                     apc_code += b"\x48\x83\xC4\x28"                          # add rsp, 0x28
@@ -1084,13 +1123,37 @@ if IS_WIN:
         finally:
             _k32.CloseHandle(hp)
 
-    def _reveal_scan():
-        """Scan for WDA windows; inject where possible, track the rest for PrintWindow."""
-        global _reveal_fallback, _reveal_scanned
-        injected, fallback = 0, []
+    def _reveal_capture_region(x, y, w, h):
+        """Capture a screen region via GDI BitBlt -> BGRA numpy array."""
+        hdc = _u32.GetDC(None)
+        if not hdc:
+            return None
+        try:
+            hdc_mem = _gdi32.CreateCompatibleDC(hdc)
+            bmp = _gdi32.CreateCompatibleBitmap(hdc, w, h)
+            old = _gdi32.SelectObject(hdc_mem, bmp)
+            _gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc, x, y, _SRCCOPY)
+            bmi = _BITMAPINFOHEADER()
+            bmi.biSize = _ct.sizeof(bmi)
+            bmi.biWidth = w
+            bmi.biHeight = -h   # top-down
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            buf = (_ct.c_ubyte * (w * h * 4))()
+            _gdi32.GetDIBits(hdc_mem, bmp, 0, h, buf, _ct.byref(bmi), 0)
+            _gdi32.SelectObject(hdc_mem, old)
+            _gdi32.DeleteObject(bmp)
+            _gdi32.DeleteDC(hdc_mem)
+            import numpy as _np
+            return _np.frombuffer(buf, _np.uint8).reshape(h, w, 4).copy()
+        finally:
+            _u32.ReleaseDC(None, hdc)
+
+    def _reveal_find_wda():
+        """Return list of (hwnd, pid, RECT) for WDA-protected windows."""
+        found = []
         @_ct.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
         def cb(hwnd, _lp):
-            nonlocal injected
             if not _u32.IsWindowVisible(hwnd) or _u32.IsIconic(hwnd):
                 return True
             val = _wt.DWORD()
@@ -1100,38 +1163,86 @@ if IS_WIN:
                 return True
             pid = _wt.DWORD()
             _u32.GetWindowThreadProcessId(hwnd, _ct.byref(pid))
-            if not pid.value:
-                return True
-            if pid.value in _reveal_skip_pids:
-                return True
-            ok = False
-            try:
-                ok = _reveal_inject(int(hwnd), pid.value)
-            except Exception:
-                pass
-            if ok:
-                injected += 1
-                log("reveal: cleared WDA on hwnd %d (pid %d)" % (hwnd, pid.value))
-            else:
+            if pid.value and pid.value not in _reveal_skip_pids:
                 r = _wt.RECT()
                 if _u32.GetWindowRect(hwnd, _ct.byref(r)):
-                    fallback.append((int(hwnd), (r.left, r.top, r.right, r.bottom)))
+                    found.append((int(hwnd), pid.value,
+                                  (r.left, r.top, r.right - r.left, r.bottom - r.top)))
             return True
         _u32.EnumWindows(cb, 0)
-        _reveal_fallback = fallback
-        _reveal_scanned = time.monotonic()
-        return injected
+        return found
+
+    def _reveal_cycle():
+        """Toggle WDA off → capture window content → restore WDA.
+        Other capture tools only see the unprotected window for ~50 ms."""
+        windows = _reveal_find_wda()
+        if not windows:
+            return
+        cleared = []
+        for hwnd, pid, rect in windows:
+            try:
+                if _reveal_inject(hwnd, pid, wda=0):
+                    cleared.append((hwnd, pid, rect))
+            except Exception:
+                pass
+        if not cleared:
+            return
+        time.sleep(0.05)
+        cache = {}
+        for hwnd, pid, (sx, sy, sw, sh) in cleared:
+            if sw > 0 and sh > 0:
+                pixels = _reveal_capture_region(sx, sy, sw, sh)
+                if pixels is not None:
+                    nz = int(pixels[:, :, :3].any(axis=2).sum())
+                    if nz > (sw * sh) // 20:
+                        cache[hwnd] = (sx, sy, sw, sh, pixels)
+        for hwnd, pid, _ in cleared:
+            try:
+                _reveal_inject(hwnd, pid, wda=_WDA_EXCLUDE)
+            except Exception:
+                pass
+        if cache:
+            with _reveal_cache_lock:
+                _reveal_cache.clear()
+                _reveal_cache.update(cache)
+            if len(cache) != len(getattr(_reveal_cycle, '_prev', {})):
+                log("reveal: captured %d protected window(s)" % len(cache))
+            _reveal_cycle._prev = cache
+
+    def _reveal_composite(img, geom):
+        """Overlay cached protected-window content onto a captured frame."""
+        with _reveal_cache_lock:
+            items = list(_reveal_cache.values())
+        if not items:
+            return img
+        ox, oy = geom["left"], geom["top"]
+        fh, fw = img.shape[:2]
+        out = None
+        for sx, sy, sw, sh, pixels in items:
+            cx, cy = sx - ox, sy - oy
+            # clip to frame bounds
+            x0 = max(0, cx)
+            y0 = max(0, cy)
+            x1 = min(fw, cx + sw)
+            y1 = min(fh, cy + sh)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            px0, py0 = x0 - cx, y0 - cy
+            if out is None:
+                out = img.copy()
+            out[y0:y1, x0:x1] = pixels[py0:py0 + (y1 - y0), px0:px0 + (x1 - x0)]
+        return out if out is not None else img
 
     def _reveal_loop(stop):
         while not stop.wait(2.0):
             try:
-                _reveal_scan()
+                _reveal_cycle()
             except Exception:
                 pass
 
     def _start_reveal():
         global _reveal_stop
-        _reveal_scan()
+        _reveal_cycle()
         _reveal_stop = threading.Event()
         t = threading.Thread(target=_reveal_loop, args=(_reveal_stop,),
                              name="reveal-wda", daemon=True)
@@ -1340,6 +1451,9 @@ class ScreenTrack(MediaStreamTrack):
                         raw = shot.raw
                         img = np.frombuffer(raw, np.uint8).reshape(shot.height, shot.width, 4)
                         changed, prev = prev is None or raw != prev, raw
+                    if REVEAL_PROTECTED and _reveal_cache:
+                        img = _reveal_composite(img, self.geom)
+                        changed = True
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
                         frame, black = self._convert(img)
