@@ -5,9 +5,8 @@ rem           add --no-autostart to run it now without starting at sign-in
 rem   Status: receive-background-status.bat (password, last log lines)
 rem   Stop  : receive-background-stop.bat
 cd /d "%~dp0"
-rem Installs on the first run, and again whenever requirements.txt changes (setup.bat keeps a copy).
-fc /b requirements.txt .venv\installed.txt >nul 2>nul || (
-  echo Installing what RemoteCam needs...
+if not exist .venv\installed.txt (
+  echo First run - installing RemoteCam...
   call setup.bat || (pause & exit /b 1)
 )
 .venv\Scripts\python.exe -m remotecam background start %*

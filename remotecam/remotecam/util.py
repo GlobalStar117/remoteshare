@@ -65,23 +65,6 @@ def describe(e):
     return str(e) or type(e).__name__
 
 
-def menu(title, entries, now, ask=None):
-    """A numbered menu. entries: [(value, label, note)]. Returns the chosen entry, or None when Enter keeps the
-    current choice (described by now)."""
-    print(f"\n{title}:")
-    for i, (_, label, note) in enumerate(entries, 1):
-        print(f"  {i}. {label}" + (f"   ({note})" if note else ""))
-    print(f"\nNow using: {now}")
-    ask = ask or input
-    while True:
-        answer = ask("Choose a number (Enter keeps the current one): ").strip()
-        if not answer:
-            return None
-        if answer.isdigit() and 1 <= int(answer) <= len(entries):
-            return entries[int(answer) - 1]
-        print(f"Type a number from 1 to {len(entries)}.")
-
-
 def gen_password():
     """Like k7mq-2xpw-r9tn: about 59 bits, easy to read out and type."""
     return "-".join("".join(secrets.choice(_ALPHABET) for _ in range(4)) for _ in range(3))

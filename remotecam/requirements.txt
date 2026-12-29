@@ -5,4 +5,3 @@ cryptography>=41        # AES-GCM / HKDF for the encrypted connection
 opencv-python-headless>=4.8               # sender: webcam capture
 pyvirtualcam>=0.12                        # receiver: the virtual camera device (OBS / Unity Capture / v4l2loopback)
 pygrabber>=0.2; sys_platform == "win32"   # sender: camera names on Windows
-sounddevice>=0.4.6                        # both: microphone (sender), virtual cable (receiver); Linux: apt install libportaudio2

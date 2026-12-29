@@ -1,10 +1,8 @@
 @echo off
-rem On the Windows VPS: creates the virtual camera (needs OBS Studio) and the virtual microphone (needs
-rem VB-CABLE, optional), then waits for the sender.
+rem On the Windows VPS: creates the virtual camera and waits for the sender. Needs OBS Studio installed.
 cd /d "%~dp0"
-rem Installs on the first run, and again whenever requirements.txt changes (setup.bat keeps a copy).
-fc /b requirements.txt .venv\installed.txt >nul 2>nul || (
-  echo Installing what RemoteCam needs...
+if not exist .venv\installed.txt (
+  echo First run - installing RemoteCam...
   call setup.bat || (pause & exit /b 1)
 )
 .venv\Scripts\python.exe -m remotecam receive %*

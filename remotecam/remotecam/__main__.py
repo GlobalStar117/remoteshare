@@ -26,9 +26,6 @@ def _parser():
     r.add_argument("--backend", help="pyvirtualcam backend: obs or unitycapture (Windows), v4l2loopback (Linux)")
     r.add_argument("--device", help="which virtual camera device, e.g. /dev/video10 on Linux")
     r.add_argument("--test", action="store_true", help="show a test pattern while no sender is connected")
-    r.add_argument("--audio-device",
-                   help="the playback device to play the sound into (default: VB-CABLE's \"CABLE Input\")")
-    r.add_argument("--no-audio", action="store_true", help="picture only: don't open a virtual microphone")
     r.add_argument("--password", help="set your own password (12+ characters) and keep it")
     r.add_argument("--new-password", action="store_true", help="make a new random password")
     r.add_argument("--show-password", action="store_true", help="print the password and exit")
@@ -45,8 +42,6 @@ def _parser():
     s.add_argument("server", nargs="?", help="the VPS address, with :port if it isn't the default")
     s.add_argument("--password", help="the receiver's password (remembered after the first connection)")
     s.add_argument("--camera", help="camera number or part of its name (see --list); 'test' sends a test pattern")
-    s.add_argument("--audio", help="microphone number or part of its name (see --list); 'default' (Windows' "
-                                   "default microphone), 'test' (a beep every second) or 'off'")
     s.add_argument("--mode", choices=["fastest", "balanced", "quality"],
                    help="fastest: lowest delay; balanced (default); quality: sharper picture, a little more delay")
     s.add_argument("--encoder", choices=["auto", "nvidia", "intel", "amd", "cpu"],
@@ -54,21 +49,15 @@ def _parser():
     s.add_argument("--scale", type=float,
                    help="send a smaller picture, e.g. 0.75 or 0.5, for a slow upload (the VPS scales it back up)")
     s.add_argument("--bitrate", type=int, help="most kbit/s to send (default: about 2500 for 720p at 30 fps)")
-    s.add_argument("--audio-bitrate", type=int, help="kbit/s for the sound (default 48 / 64 / 96 by mode)")
     s.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=None,
                    help="flip the picture left to right (--no-mirror turns it off again)")
-    s.add_argument("--choose", action=argparse.BooleanOptionalAction, default=None,
-                   help="pick the video and sound sources from menus (remembered). The menus show at every start "
-                        "unless --camera / --audio are given; --no-choose skips them")
-    s.add_argument("--list", action="store_true", help="list the cameras and microphones, and exit")
+    s.add_argument("--choose", action="store_true",
+                   help="pick the video source from a menu (remembered), then start sending")
+    s.add_argument("--list", action="store_true", help="list the cameras and exit")
     s.add_argument("--forget", action="store_true", help="forget the saved address and password, then exit")
 
     c = sub.add_parser("check", help="on the VPS: find out why a meeting app doesn't show the camera")
     c.add_argument("--port", type=int, default=P.DEFAULT_PORT, help="the receiver's port")
-    c.add_argument("--sound", action="store_true",
-                   help="only the sound, in depth: why is there no virtual microphone (fix-audio.bat)")
-    c.add_argument("--fix", action="store_true",
-                   help="with --sound, as administrator: turn the Windows Audio services on")
     return ap
 
 
@@ -143,19 +132,7 @@ def _receive_once(args, conf):
             print(camera_help(args.backend))
         return 1
 
-    sound, sound_problem, no_sound_reason = None, "off (--no-audio)", "it was started with --no-audio"
-    if not args.no_audio:
-        from .audio import AudioError, AudioOutput
-        sound = AudioOutput(args.audio_device)
-        try:
-            sound.start()
-        except AudioError as e:
-            sound, sound_problem = None, "none, so the sender's sound can't be used here"
-            no_sound_reason = "it has no virtual audio cable" if "cable" in str(e) else f"its sound failed: {e}"
-            print(f"\nNo virtual microphone: {e}\nThe camera works without it.", flush=True)
-
-    receiver = Receiver(vcam, key, salt, iterations, port=args.port, bind=args.bind, sound=sound,
-                        no_sound_reason=no_sound_reason)
+    receiver = Receiver(vcam, key, salt, iterations, port=args.port, bind=args.bind)
 
     async def run():
         try:
@@ -164,30 +141,17 @@ def _receive_once(args, conf):
             print(f"Could not listen on port {args.port}: {e}")
             return 1
         addr = local_address() or "this server's address"
-        mic = sound.microphone if sound else sound_problem
         print(f"\nRemoteCam receiver {__version__} is running.\n"
-              f"  Virtual camera:      {vcam.device}, {width}x{height} at {args.fps} fps\n"
-              f"  Virtual microphone:  {mic}\n"
-              f"  Port:                {port} (TCP)\n"
-              f"  Password:            {password}\n\n"
+              f"  Virtual camera:  {vcam.device}, {width}x{height} at {args.fps} fps\n"
+              f"  Port:            {port} (TCP)\n"
+              f"  Password:        {password}\n\n"
               f"On the computer with the webcam, run:\n"
               f"  send.bat <this server's public address{'' if port == P.DEFAULT_PORT else f':{port}'}>"
               f" --password {password}\n"
               f"(this machine's own address is {addr}; on most VPSs that is also the public one)\n\n"
-              f"In Zoom, Teams, Meet or any other app on this machine, choose the camera \"{vcam.device}\""
-              + (f" and the microphone \"{sound.microphone}\"" if sound else "") + ".\n"
+              f"In Zoom, Teams, Meet or any other app on this machine, choose the camera \"{vcam.device}\".\n"
               + ("Stop it with receive-background-stop.bat.\n" if args.background else "Press Ctrl+C to stop.\n"),
               flush=True)
-        if sound:
-            from .audio import PRIVACY_FIX, default_output_is, microphone_blocked
-            blocked = microphone_blocked()
-            if blocked:
-                print(f"Note: Windows doesn't let programs use microphones here ({'; '.join(blocked)}: off), so the\n"
-                      f"meeting can't hear \"{sound.microphone}\". {PRIVACY_FIX}\n", flush=True)
-            if default_output_is(sound.device):
-                print(f"Note: \"{sound.device}\" is also Windows' default speaker here, so the meeting's own sound\n"
-                      f"would go into the microphone too. In the meeting's settings choose another speaker, or in\n"
-                      f"Windows' sound settings make another output device the default.\n", flush=True)
         if args.background:
             log(f"Ready: \"{vcam.device}\" {width}x{height}, waiting for the sender on port {port}.")
         await receiver.serve()
@@ -198,21 +162,15 @@ def _receive_once(args, conf):
         return 0
     finally:
         vcam.stop()
-        if sound:
-            sound.stop()
         print("\nStopped.")
 
 
 def _send(args):
     from . import sender as S
 
-    from . import audio as A
-
     if args.list:
         print("Cameras:")
         S.list_cameras()
-        print("Microphones:")
-        A.list_microphones()
         return 0
     conf = load_conf("sender")
     if args.forget:
@@ -240,55 +198,37 @@ def _send(args):
         value = getattr(args, name)
         return value if value is not None else conf.get(name, default)
 
-    camera_spec, audio_spec = pick("camera", None), pick("audio", "default")
-    if args.choose and not interactive:
-        raise SystemExit("--choose needs a console window to ask in.")
-    # The menus show at every start (Enter keeps the last choice), unless the source was given or --no-choose.
-    ask_video = interactive and args.choose is not False and (args.choose or args.camera is None)
-    ask_audio = interactive and args.choose is not False and (args.choose or args.audio is None)
-    if ask_video:
+    camera_spec = pick("camera", None)
+    if args.choose:
+        if not interactive:
+            raise SystemExit("--choose needs a console window to ask in.")
         camera_spec = S.choose_source(camera_spec)
-    if ask_audio:
-        audio_spec = A.choose_audio(audio_spec)
-    if ask_video or ask_audio:
-        conf.update(camera=camera_spec, audio=audio_spec)
+        conf["camera"] = camera_spec
         save_conf("sender", conf)  # remembered even if the first connection fails
-        print()
     mode, encoder, scale = pick("mode", "balanced"), pick("encoder", "auto"), float(pick("scale", 1.0))
     bitrate, mirror = pick("bitrate", None), bool(pick("mirror", False))
-    audio_bitrate = pick("audio_bitrate", None)
     if not 0.25 <= scale <= 1:
         raise SystemExit("--scale must be between 0.25 and 1")
     if bitrate is not None and not 100 <= bitrate <= 50000:
         raise SystemExit("--bitrate is in kbit/s, between 100 and 50000")
-    if audio_bitrate is not None and not 16 <= audio_bitrate <= 256:
-        raise SystemExit("--audio-bitrate is in kbit/s, between 16 and 256")
     index, label = S.resolve_camera(camera_spec)
     camera = S.TestPatternSource() if index == "test" else S.CameraSource(index, label)
-    audio_kind, audio_name, audio_label = A.resolve_audio(audio_spec)
-    sound = A.make_source(audio_kind, audio_name)
-    if audio_kind == "mic" and A.microphone_blocked():
-        print(f"Note: Windows doesn't let programs use microphones on this computer "
-              f"({'; '.join(A.microphone_blocked())}: off).\n{A.PRIVACY_FIX}\n", flush=True)
 
     def remember():
         save_conf("sender", {"server": f"{host}:{port}" if ":" not in host else f"[{host}]:{port}",
-                             "password": password, "camera": camera_spec, "audio": audio_spec, "mode": mode,
-                             "encoder": encoder, "scale": scale, "bitrate": bitrate, "audio_bitrate": audio_bitrate,
-                             "mirror": mirror})
+                             "password": password, "camera": camera_spec, "mode": mode, "encoder": encoder,
+                             "scale": scale, "bitrate": bitrate, "mirror": mirror})
 
-    print(f"RemoteCam sender {__version__}: {label} + {audio_label} -> {host}:{port}, mode {mode}. "
-          f"Press Ctrl+C to stop.", flush=True)
+    print(f"RemoteCam sender {__version__}: {label} -> {host}:{port}, mode {mode}. Press Ctrl+C to stop.",
+          flush=True)
     sender = S.Sender(host, port, password, camera, kbps=bitrate, mode=mode, encoder=encoder, scale=scale,
-                      mirror=mirror, on_connected=remember, sound=sound, sound_kbps=audio_bitrate)
+                      mirror=mirror, on_connected=remember)
     try:
         return asyncio.run(sender.run())
     except KeyboardInterrupt:
         return 0
     finally:
         camera.stop()
-        if sound:
-            sound.stop()
         print("\nStopped.")
 
 
@@ -296,8 +236,8 @@ def main(argv=None):
     args = _parser().parse_args(argv)
     try:
         if args.cmd == "check":
-            from .check import run, run_sound
-            return run_sound(args.fix) if args.sound else run(args.port)
+            from .check import run
+            return run(args.port)
         if args.cmd == "background":
             from . import background
             if args.action == "start":

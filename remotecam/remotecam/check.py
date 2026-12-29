@@ -1,10 +1,8 @@
-"""`python -m remotecam check` (check-camera.bat): why doesn't a meeting app show the RemoteCam picture, or hear its
-sound? Windows only.
+"""`python -m remotecam check` (check-camera.bat): why doesn't a meeting app show the RemoteCam picture? Windows only.
 
 Checks, in order: OBS's camera driver, the receiver, the picture an app actually gets from the camera, Windows'
-camera privacy switches, Media Foundation on Windows Server; then the sound: the Windows Audio service, VB-CABLE,
-the microphone privacy switches and whether sound arrives on the virtual microphone; last, whether Chrome / Edge
-list the camera and the microphone. Nothing here opens a real webcam or microphone.
+camera privacy switches, Media Foundation on Windows Server, and whether Chrome / Edge list the camera. Nothing
+here opens a real webcam.
 """
 import http.server
 import json
@@ -283,250 +281,6 @@ def check_media_foundation():
                 "Install the Windows Media Feature Pack (Settings > Apps > Optional features), then restart.")
 
 
-def check_sound_service():
-    try:
-        out = subprocess.run(["sc", "query", "Audiosrv"], capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return True
-    if "RUNNING" in out:
-        _report(True, "The Windows Audio service is running")
-        return True
-    _report(False, "The Windows Audio service isn't running (Windows Server turns it off), so there is no sound at all",
-            "In an administrator PowerShell run:\n"
-            "  Set-Service Audiosrv -StartupType Automatic; Start-Service Audiosrv\n"
-            "then start the receiver again.")
-    return False
-
-
-def _cable_driver_installed():
-    ps = "Get-CimInstance Win32_SoundDevice | ForEach-Object { $_.Name }"
-    try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
-                             timeout=30).stdout
-    except Exception:
-        return None
-    return "vb-audio virtual cable" in out.lower()
-
-
-def check_cable():
-    """Is there a virtual cable this session can use? Returns (playback device, its microphone) or None."""
-    from . import audio as A
-    try:
-        cable = A.find_cable()
-    except A.AudioError as e:
-        installed = _cable_driver_installed()
-        if installed and A.in_remote_desktop():
-            _report(False, "VB-CABLE is installed, but Remote Desktop hides it in this session",
-                    A.REMOTE_DESKTOP_NOTE)
-        elif installed:
-            _report(False, "VB-CABLE is installed, but Windows doesn't list its devices",
-                    "Restart the VPS. If that doesn't help, run the VB-CABLE installer again as administrator.")
-        else:
-            _report(False, "No virtual microphone: VB-CABLE isn't installed",
-                    f"Install VB-CABLE (free) from {A.VBCABLE_URL}: unzip it, right-click VBCABLE_Setup_x64.exe >\n"
-                    "Run as administrator > Install Driver, restart the VPS, then start the receiver again.\n"
-                    "Without it the camera still works, without sound." + ("" if "sound library" not in str(e) else
-                                                                           f"\n({e})"))
-        return None
-    mic = A.cable_microphone(cable)
-    if not mic:
-        _report(False, f"Windows lists \"{cable}\" but not its recording side, which meeting apps use",
-                "Open Sound settings > More sound settings > Recording, right-click > Show disabled devices,\n"
-                "and enable \"CABLE Output\".")
-        return None
-    _report(True, f"Windows lists the virtual microphone \"{mic}\"")
-    if A.default_output_is(cable):
-        _report(None, f"\"{cable}\" is also Windows' default speaker, so the meeting's own sound would go into the "
-                      "microphone",
-                "In the meeting's settings choose another speaker, or make another output device the default in\n"
-                "Windows' sound settings.")
-    return cable, mic
-
-
-def check_microphone_privacy():
-    from .audio import PRIVACY_FIX, microphone_blocked
-    off = microphone_blocked()
-    if off:
-        _report(False, "Windows microphone privacy is switched off: " + "; ".join(off),
-                PRIVACY_FIX.replace(" and \"Let", "\nand \"Let") + " Then restart the browser.")
-        return False
-    _report(True, "Windows microphone privacy allows apps to use microphones")
-    return True
-
-
-def check_sound(receiver_up, mic, allowed):
-    """Listen to the virtual microphone for 2 seconds, the way a meeting app would."""
-    if not (receiver_up and mic and allowed):
-        return
-    import numpy as np
-    from . import audio as A
-    got = []
-    try:
-        stream, _ = A._open("in", mic, lambda data, n, t, status: got.append(int(np.abs(data.astype(np.int32)).max())), A.FRAME)
-    except A.AudioError as e:
-        _report(None, f"Couldn't listen to \"{mic}\" ({e})")
-        return
-    time.sleep(2)
-    stream.close()
-    peak = max(got, default=0)
-    if peak > 30:
-        _report(True, f"Sound arrives on \"{mic}\" (loudest: {20 * np.log10(peak / 32768):.0f} dB)")
-    else:
-        _report(None, f"\"{mic}\" is silent: no sound is coming from the sender right now",
-                "On your computer, check that the sender window says \"Sound: ...\" and that its status line\n"
-                "shows a sound level when you speak (choose the right source when send.bat starts).")
-
-
-# ---------------------------------------------------------------- deep sound diagnosis (fix-audio.bat)
-
-_SOUND_PS = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-$r = @{}
-$r.services = @(Get-Service AudioEndpointBuilder, Audiosrv | ForEach-Object {
-    @{ name = $_.Name; status = "$($_.Status)"; start = "$($_.StartType)" } })
-$r.devices = @(Get-PnpDevice | Where-Object {
-    $_.FriendlyName -match 'VB-Audio|Virtual Audio Cable|Voicemeeter' -and $_.Class -ne 'AudioEndpoint' } |
-    ForEach-Object { @{ name = $_.FriendlyName; status = "$($_.Status)"; code = [int]$_.ConfigManagerErrorCode;
-                        present = [bool]$_.Present } })
-$r.endpoints = @(Get-PnpDevice -Class AudioEndpoint | ForEach-Object {
-    @{ name = $_.FriendlyName; status = "$($_.Status)"; present = [bool]$_.Present } })
-$r.store = @((pnputil /enum-drivers) -match 'vb-audio|vbaudio|vbcable|vbmme').Count
-$r | ConvertTo-Json -Depth 4 -Compress
-"""
-
-# Device Manager's error codes, in plain words.
-_PROBLEMS = {
-    1: "it isn't set up correctly", 10: "it can't start", 18: "its driver needs reinstalling",
-    22: "it is disabled in Device Manager", 24: "it isn't working or has no driver", 28: "its driver isn't installed",
-    31: "Windows can't load its driver", 37: "its driver can't start", 39: "its driver is missing or damaged",
-    43: "Windows stopped it after it reported problems", 48: "Windows blocks its driver", 52:
-    "Windows can't verify its driver's signature",
-}
-
-
-def _sound_state():
-    try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", _SOUND_PS], capture_output=True, text=True,
-                             timeout=90).stdout
-        data = json.loads(out.strip() or "{}")
-    except Exception:
-        data = {}
-    for k in ("services", "devices", "endpoints"):
-        v = data.get(k) or []
-        data[k] = v if isinstance(v, list) else [v]
-    return data
-
-
-def _is_admin():
-    try:
-        import ctypes
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
-
-
-def _fix_services(services):
-    """Set both sound services to start automatically and start them (Endpoint Builder first). Needs admin."""
-    ps = ("$ErrorActionPreference = 'Stop'; foreach ($n in 'AudioEndpointBuilder', 'Audiosrv') { "
-          "Set-Service $n -StartupType Automatic; Start-Service $n }")
-    r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=60)
-    return r.returncode == 0, (r.stderr or "").strip().splitlines()[:1]
-
-
-def run_sound(fix=False):
-    """Why is there no virtual microphone? Says which of the usual reasons it is, and fixes the services."""
-    from . import audio as A
-    if sys.platform != "win32":
-        print("The sound check is for Windows.")
-        return 1
-    edition = platform.win32_edition() or ""
-    session = os.environ.get("SESSIONNAME") or "?"
-    print(f"Sound check on Windows {platform.release()} {edition} ({platform.version()}), session \"{session}\""
-          f"{' (Remote Desktop)' if A.in_remote_desktop() else ''}, "
-          f"{'as administrator' if _is_admin() else 'not as administrator'}.\n")
-    state = _sound_state()
-
-    # 1. The two Windows sound services. Without them there is no sound device at all, VB-CABLE included.
-    off = [x for x in state["services"] if x.get("status") != "Running" or x.get("start") == "Disabled"]
-    if not state["services"]:
-        _report(None, "Couldn't read the Windows sound services")
-    elif not off:
-        _report(True, "The Windows Audio services are running (Audiosrv, AudioEndpointBuilder)")
-    elif fix and _is_admin():
-        ok, err = _fix_services(off)
-        if ok:
-            _report(True, "Turned the Windows Audio services on, and set them to start with Windows")
-            state = _sound_state()
-        else:
-            _report(False, "Couldn't turn the Windows Audio services on" + (f": {err[0]}" if err else ""),
-                    "Open services.msc, set \"Windows Audio\" and \"Windows Audio Endpoint Builder\" to\n"
-                    "Automatic, start both, then restart the VPS.")
-    else:
-        names = ", ".join(f"{x.get('name')} ({x.get('status')}, {x.get('start')})" for x in off)
-        _report(False, f"The Windows Audio services are off: {names}",
-                "Run fix-audio.bat: it asks for administrator rights and turns them on. Many VPS images switch\n"
-                "them off, and then Windows shows no sound device at all, VB-CABLE included.")
-
-    # 2. The VB-CABLE driver itself, as Device Manager sees it.
-    devices = [d for d in state["devices"] if d.get("present")]
-    cable = [d for d in devices if "vb-audio virtual cable" in (d.get("name") or "").lower()]
-    if cable and all(d.get("code", 0) == 0 for d in cable):
-        _report(True, "The VB-CABLE driver is installed and working (Device Manager: \"VB-Audio Virtual Cable\")")
-    elif cable:
-        d = next(d for d in cable if d.get("code", 0))
-        why = _PROBLEMS.get(d["code"], f"Device Manager error code {d['code']}")
-        fixes = {22: "Open Device Manager > Sound, video and game controllers > VB-Audio Virtual Cable >\n"
-                     "right-click > Enable device.",
-                 52: "Install the newest VB-CABLE driver pack from https://vb-audio.com/Cable/ and run Windows\n"
-                     "Update, then restart. Don't turn signature checks off."}
-        _report(False, f"VB-CABLE is installed, but {why} (code {d['code']})",
-                fixes.get(d["code"], "Run VBCABLE_Setup_x64.exe again as administrator: first Remove Driver,\n"
-                                     "restart, then Install Driver, and restart again."))
-    else:
-        staged = state.get("store", 0)
-        _report(False, "The VB-CABLE driver isn't installed" +
-                (" (its files are on the VPS, but no device was created)" if staged else ""),
-                f"1. Download the driver pack from {A.VBCABLE_URL} and unzip ALL of it into a folder\n"
-                "   (running the installer from inside the zip fails).\n"
-                "2. Right-click VBCABLE_Setup_x64.exe > Run as administrator > Install Driver.\n"
-                "3. Restart the VPS, even if the installer doesn't ask. The device only appears after that.\n"
-                "If the installer shows an error, run this check again and send its output with the error.")
-
-    # 3. The sound devices it creates: in Windows as a whole, and in this session.
-    endpoints = [e for e in state["endpoints"] if e.get("present")]
-    system_cable = [e["name"] for e in endpoints if "vb-audio" in (e.get("name") or "").lower()]
-    try:
-        session_in = [n for n, _ in A.devices("in")]
-        session_out = [n for n, _ in A.devices("out")]
-    except A.AudioError as e:
-        session_in = session_out = []
-        _report(False, f"RemoteCam can't use sound here: {e}")
-    session_cable = [n for n in session_in + session_out if "vb-audio" in n.lower()]
-    told_rdp = False
-    if session_cable:
-        mic = next((n for n in session_in if "vb-audio virtual cable" in n.lower()), None)
-        _report(True, f"This session has the virtual microphone \"{mic or session_cable[0]}\". Restart the receiver "
-                      "and it will use it.")
-    elif system_cable and A.in_remote_desktop():
-        _report(False, "Windows has VB-CABLE's devices (" + ", ".join(system_cable) + "), but Remote Desktop hides "
-                       "them from this session", A.REMOTE_DESKTOP_NOTE)
-        told_rdp = True
-    elif system_cable:
-        _report(False, "Windows has VB-CABLE's devices (" + ", ".join(system_cable) + "), but this session doesn't "
-                       "see them",
-                "Restart the VPS. If they're still missing, open Sound settings > More sound settings,\n"
-                "right-click in the Playback and Recording lists > Show disabled devices, and enable the CABLE ones.")
-    if not session_cable and not told_rdp and any("remote audio" in n.lower() for n in session_in):
-        _report(None, "Without VB-CABLE: Remote Desktop already brings your PC's microphone in as \"Remote Audio\"",
-                "Choose \"Remote Audio\" as the microphone in the meeting, and send with --audio off. It needs\n"
-                "Remote Desktop Connection > Show Options > Local Resources > Remote audio > Settings >\n"
-                "\"Record from this computer\".")
-    print("\n       Sound devices this session sees:")
-    print("         playback:  " + (", ".join(session_out) or "none"))
-    print("         recording: " + (", ".join(session_in) or "none"))
-    return 1 if False in _results else 0
-
-
 def _browsers():
     local = os.environ.get("LOCALAPPDATA", "")
     candidates = [
@@ -549,18 +303,16 @@ _PAGE = b"""<!DOCTYPE html><html><body><script>
   let r;
   try {
     const d = await navigator.mediaDevices.enumerateDevices();
-    r = JSON.stringify({video: d.filter(x => x.kind === "videoinput").map(x => x.label),
-                        audio: d.filter(x => x.kind === "audioinput").map(x => x.label)});
+    r = JSON.stringify(d.filter(x => x.kind === "videoinput").map(x => x.label));
   } catch (e) { r = JSON.stringify({error: String(e)}); }
   await fetch("/result?" + encodeURIComponent(r));
 })();
 </script></body></html>"""
 
 
-def browser_devices(exe, timeout=25):
-    """{"video": [...], "audio": [...]}: the cameras and microphones a Chromium browser lists, using a throwaway
-    profile that already has camera and microphone permission for a local test page (without permission, browsers
-    show only one of each). Nothing is opened."""
+def browser_cameras(exe, timeout=25):
+    """The cameras a Chromium browser lists, using a throwaway profile that already has camera permission for a
+    local test page (without permission, browsers show only one camera). No camera is opened."""
     answer, got = [], threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -582,9 +334,8 @@ def browser_devices(exe, timeout=25):
     profile = tempfile.mkdtemp(prefix="remotecam-check-")
     os.makedirs(os.path.join(profile, "Default"))
     with open(os.path.join(profile, "Default", "Preferences"), "w") as f:
-        allow = {f"http://127.0.0.1:{port},*": {"setting": 1}}
         json.dump({"profile": {"content_settings": {"exceptions": {
-            "media_stream_camera": allow, "media_stream_mic": allow}}}}, f)
+            "media_stream_camera": {f"http://127.0.0.1:{port},*": {"setting": 1}}}}}}, f)
     proc = subprocess.Popen([exe, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
                              f"--user-data-dir={profile}", f"http://127.0.0.1:{port}/"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -599,32 +350,23 @@ def browser_devices(exe, timeout=25):
     if not answer:
         return None
     data = json.loads(answer[0])
-    return data if isinstance(data, dict) and "video" in data else None
+    return data if isinstance(data, list) else None
 
 
-def check_browsers(mic=None):
+def check_browsers():
     found = _browsers()
     if not found:
         _report(None, "Neither Chrome nor Edge is installed in the usual place; skipped the browser check")
         return
     for name, exe in found:
-        seen = browser_devices(exe)
-        if seen is None:
+        cams = browser_cameras(exe)
+        if cams is None:
             _report(None, f"{name}: couldn't run the browser check")
-            continue
-        cams = seen["video"]
-        if CAMERA in cams:
+        elif CAMERA in cams:
             _report(True, f"{name} lists \"{CAMERA}\"")
         else:
             _report(False, f"{name} doesn't list \"{CAMERA}\" (it sees: {', '.join(cams) or 'no camera'})",
                     "Fix the lines marked FAIL above, then restart the browser.")
-        if mic:
-            if any(mic.lower() in label.lower() for label in seen.get("audio", [])):
-                _report(True, f"{name} lists the microphone \"{mic}\"")
-            else:
-                mics = sorted({l for l in seen.get("audio", []) if l and not l.startswith(("Default", "Communications"))})
-                _report(False, f"{name} doesn't list \"{mic}\" (it sees: {', '.join(mics) or 'no microphone'})",
-                        "Fix the lines marked FAIL above, then restart the browser.")
 
 
 MEET_STEPS = """
@@ -634,7 +376,6 @@ In Google Meet (on this VPS):
      A browser that was already open when OBS was installed keeps its old camera list.
   3. In Meet, open the three-dot menu > Settings > Video, and choose "OBS Virtual Camera" as the camera.
      If Meet says the camera is blocked: click the icon left of the address, set Camera to Allow, reload.
-     Under Audio choose "{mic}" as the microphone{speaker}.
   4. Don't click "Start Virtual Camera" in OBS: it fails while RemoteCam is running (that's normal),
      because RemoteCam is already feeding the camera. You can close OBS.
 """
@@ -644,20 +385,14 @@ def run(port):
     if sys.platform != "win32":
         print("The camera check is for Windows.")
         return 1
-    print("Checking why a meeting app might not show the RemoteCam camera or hear its sound...\n")
+    print("Checking why a meeting app might not show the RemoteCam camera...\n")
     check_driver()
     obs_open = check_obs_running()
     up = check_receiver(port)
     check_picture(up, obs_open)
     check_privacy()
     check_media_foundation()
-    print("\nSound:")
-    cable = check_cable() if check_sound_service() else None
-    allowed = check_microphone_privacy()
-    check_sound(up, cable and cable[1], allowed)
-    print("\n       (checking Chrome / Edge, this takes a few seconds...)")
-    check_browsers(cable and cable[1])
-    print(MEET_STEPS.format(
-        mic=cable[1] if cable else "CABLE Output (VB-Audio Virtual Cable)",
-        speaker=f',\n     and as the speaker anything except "{cable[0]}"' if cable else ""))
+    print("       (checking Chrome / Edge, this takes a few seconds...)")
+    check_browsers()
+    print(MEET_STEPS)
     return 1 if False in _results else 0

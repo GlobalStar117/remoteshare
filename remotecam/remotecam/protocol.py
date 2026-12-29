@@ -34,14 +34,13 @@ MAX_MESSAGE = 16 * 1024 * 1024
 HANDSHAKE_TIMEOUT = 15
 
 # Message types.
-HELLO = 1  # S->C  json: the virtual camera's width, height, fps and device name; "audio": the virtual mic or null
+HELLO = 1  # S->C  json: the virtual camera's width, height, fps and device name
 VIDEO = 2  # C->S  seq(u32) | one H.264 access unit (Annex B)
 ACK = 3    # S->C  seq(u32): that frame has been decoded and is on the virtual camera
 PING = 4   # C->S  keep-alive, echoed back as PONG
 PONG = 5
 INFO = 6   # C->S  json: which camera the sender uses (for the receiver's log)
 BYE = 7    # S->C  json: the receiver is dropping this sender (another sender took over)
-AUDIO = 8  # C->S  seq(u32) | one Opus packet: 10 ms of 48 kHz mono sound (set up by INFO's "audio")
 
 # Handshake status byte.
 OK, BAD_PASSWORD, LOCKED = 0, 1, 2
