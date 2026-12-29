@@ -75,6 +75,186 @@ if IS_MAC:
 
 warnings.filterwarnings("ignore", category=DeprecationWarning, module="mss")
 
+# ---------------------------------------------------------------------------
+# Protected window capture (WDA_EXCLUDEFROMCAPTURE bypass)
+# ---------------------------------------------------------------------------
+# Captures windows hidden by WDA_EXCLUDEFROMCAPTURE via PrintWindow on their
+# unprotected rendering child windows. The captured content is composited
+# onto the screen frame so RemoteShare viewers see it, while the window stays
+# hidden from other capture tools (Zoom, Teams, OBS).
+# ---------------------------------------------------------------------------
+if IS_WIN:
+    from ctypes import wintypes as _wt
+
+    _user32 = ctypes.windll.user32
+    _gdi32 = ctypes.windll.gdi32
+    _kernel32 = ctypes.windll.kernel32
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", _wt.DWORD), ("biWidth", ctypes.c_long),
+            ("biHeight", ctypes.c_long), ("biPlanes", _wt.WORD),
+            ("biBitCount", _wt.WORD), ("biCompression", _wt.DWORD),
+            ("biSizeImage", _wt.DWORD), ("biXPelsPerMeter", ctypes.c_long),
+            ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", _wt.DWORD),
+            ("biClrImportant", _wt.DWORD),
+        ]
+
+    class _RGBQUAD(ctypes.Structure):
+        _fields_ = [("rgbBlue", ctypes.c_ubyte), ("rgbGreen", ctypes.c_ubyte),
+                    ("rgbRed", ctypes.c_ubyte), ("rgbReserved", ctypes.c_ubyte)]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", _RGBQUAD * 1)]
+
+    _WDA_NONE = 0
+    _PW_RENDERFULLCONTENT = 0x02
+
+    class ProtectedWindowCapture:
+        """Discovers WDA-protected windows and captures their content via
+        PrintWindow on unprotected rendering child windows."""
+
+        def __init__(self):
+            self._targets = {}      # parent_hwnd -> child_hwnd
+            self._last_scan = 0.0
+            self._scan_interval = 3.0
+
+        def scan(self):
+            """Find WDA-protected windows and their capturable children."""
+            now = time.monotonic()
+            if now - self._last_scan < self._scan_interval:
+                return
+            self._last_scan = now
+            new_targets = {}
+            protected = []
+
+            @ctypes.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
+            def _enum_top(hwnd, _):
+                aff = _wt.DWORD(0)
+                _user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(aff))
+                if aff.value != _WDA_NONE and _user32.IsWindowVisible(hwnd):
+                    if not _user32.IsIconic(hwnd):
+                        protected.append(hwnd)
+                return True
+            _user32.EnumWindows(_enum_top, 0)
+
+            for parent in protected:
+                if parent in self._targets:
+                    child = self._targets[parent]
+                    if _user32.IsWindow(child):
+                        new_targets[parent] = child
+                        continue
+                child = self._find_render_child(parent)
+                if child:
+                    new_targets[parent] = child
+            self._targets = new_targets
+
+        def _find_render_child(self, parent):
+            """Enumerate children and find one that renders real content."""
+            candidates = []
+            @ctypes.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
+            def _enum_child(hwnd, _):
+                candidates.append(hwnd)
+                return True
+            _user32.EnumChildWindows(parent, _enum_child, 0)
+
+            for hwnd in candidates:
+                rect = _wt.RECT()
+                _user32.GetClientRect(hwnd, ctypes.byref(rect))
+                w = rect.right - rect.left
+                h = rect.bottom - rect.top
+                if w < 10 or h < 10:
+                    continue
+                pixels = self._printwindow(hwnd, w, h)
+                if pixels is None:
+                    continue
+                total = w * h
+                non_black = 0
+                for i in range(0, min(len(pixels), total * 4), 4 * 37):
+                    b, g, r = pixels[i], pixels[i+1], pixels[i+2]
+                    if b > 5 or g > 5 or r > 5:
+                        non_black += 1
+                if non_black > 2:
+                    return hwnd
+            return None
+
+        def _printwindow(self, hwnd, w, h):
+            """PrintWindow PW_RENDERFULLCONTENT, return raw BGRA bytes or None."""
+            dc = _user32.GetDC(hwnd)
+            if not dc:
+                return None
+            try:
+                mem_dc = _gdi32.CreateCompatibleDC(dc)
+                bmp = _gdi32.CreateCompatibleBitmap(dc, w, h)
+                old = _gdi32.SelectObject(mem_dc, bmp)
+                ok = _user32.PrintWindow(hwnd, mem_dc, _PW_RENDERFULLCONTENT)
+                if not ok:
+                    _gdi32.SelectObject(mem_dc, old)
+                    _gdi32.DeleteObject(bmp)
+                    _gdi32.DeleteDC(mem_dc)
+                    return None
+                bmi = _BITMAPINFO()
+                ctypes.memset(ctypes.byref(bmi), 0, ctypes.sizeof(_BITMAPINFO))
+                bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                bmi.bmiHeader.biWidth = w
+                bmi.bmiHeader.biHeight = -h
+                bmi.bmiHeader.biPlanes = 1
+                bmi.bmiHeader.biBitCount = 32
+                buf = ctypes.create_string_buffer(w * h * 4)
+                _gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+                _gdi32.SelectObject(mem_dc, old)
+                _gdi32.DeleteObject(bmp)
+                _gdi32.DeleteDC(mem_dc)
+                return buf.raw
+            finally:
+                _user32.ReleaseDC(hwnd, dc)
+
+        def capture_into(self, img, geom):
+            """Composite protected window captures onto the screen frame.
+            img: numpy BGRA array (h, w, 4). geom: monitor dict with left/top."""
+            if not self._targets:
+                return
+            mon_left = geom.get("left", 0)
+            mon_top = geom.get("top", 0)
+            mon_h, mon_w = img.shape[:2]
+
+            for parent, child in list(self._targets.items()):
+                try:
+                    if not _user32.IsWindow(child) or _user32.IsIconic(parent):
+                        continue
+                    # Get child window size
+                    cr = _wt.RECT()
+                    _user32.GetClientRect(child, ctypes.byref(cr))
+                    cw = cr.right - cr.left
+                    ch = cr.bottom - cr.top
+                    if cw < 10 or ch < 10:
+                        continue
+                    # Get parent window position on screen
+                    pr = _wt.RECT()
+                    _user32.GetWindowRect(parent, ctypes.byref(pr))
+                    # Position relative to the captured monitor
+                    x = pr.left - mon_left
+                    y = pr.top - mon_top
+                    # Capture child content
+                    pixels = self._printwindow(child, cw, ch)
+                    if pixels is None:
+                        continue
+                    child_img = np.frombuffer(pixels, np.uint8).reshape(ch, cw, 4)
+                    # Clip to monitor bounds
+                    sx = max(0, -x)
+                    sy = max(0, -y)
+                    dx = max(0, x)
+                    dy = max(0, y)
+                    bw = min(cw - sx, mon_w - dx)
+                    bh = min(ch - sy, mon_h - dy)
+                    if bw <= 0 or bh <= 0:
+                        continue
+                    img[dy:dy+bh, dx:dx+bw] = child_img[sy:sy+bh, sx:sx+bw]
+                except Exception:
+                    continue
+
+    _pwc = ProtectedWindowCapture()
+
 import numpy as np
 import mss
 import aiohttp
@@ -1026,6 +1206,16 @@ class ScreenTrack(MediaStreamTrack):
                         raw = shot.raw
                         img = np.frombuffer(raw, np.uint8).reshape(shot.height, shot.width, 4)
                         changed, prev = prev is None or raw != prev, raw
+                    # Composite WDA-protected window content onto the frame
+                    if IS_WIN:
+                        try:
+                            _pwc.scan()
+                            if _pwc._targets:
+                                img = img.copy()
+                                _pwc.capture_into(img, self.geom)
+                                changed = True
+                        except Exception:
+                            pass
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
                         frame, black = self._convert(img)
