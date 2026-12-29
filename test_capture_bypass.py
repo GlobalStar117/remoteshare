@@ -1,79 +1,85 @@
-"""Test which capture method can see WDA-protected windows WITHOUT removing WDA.
-Run as admin on the VPS where Parakeet AI is running."""
+"""Test Magnification API + DWM Thumbnail capture on protected windows.
+Finds windows by keyword (nicsial, parakeet, pmodule) regardless of
+visibility or WDA status, then tests if the Magnification API or DWM
+thumbnails can see the content that standard capture cannot."""
 import ctypes
 from ctypes import wintypes
-import struct, time, sys
+import time, sys
 
 u32 = ctypes.WinDLL("user32", use_last_error=True)
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 gdi = ctypes.WinDLL("gdi32", use_last_error=True)
 dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
 
-# ---------------------------------------------------------------------------
-# Step 1: find a WDA-protected window
-# ---------------------------------------------------------------------------
 u32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM), wintypes.LPARAM]
 u32.EnumWindows.restype = wintypes.BOOL
+u32.EnumChildWindows.argtypes = [wintypes.HWND, ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM), wintypes.LPARAM]
+u32.EnumChildWindows.restype = wintypes.BOOL
 u32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 u32.GetWindowDisplayAffinity.restype = wintypes.BOOL
 u32.IsWindowVisible.argtypes = [wintypes.HWND]
 u32.IsWindowVisible.restype = wintypes.BOOL
 u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 u32.GetWindowTextW.restype = ctypes.c_int
+u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+u32.GetClassNameW.restype = ctypes.c_int
 u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 u32.GetWindowRect.restype = wintypes.BOOL
+u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+u32.GetWindowLongW.restype = ctypes.c_long
+u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+u32.GetDC.argtypes = [wintypes.HWND]
+u32.GetDC.restype = wintypes.HDC
+u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+u32.ReleaseDC.restype = ctypes.c_int
+u32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+u32.PrintWindow.restype = wintypes.BOOL
+u32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+    wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPARAM]
+u32.CreateWindowExW.restype = wintypes.HWND
+u32.DestroyWindow.argtypes = [wintypes.HWND]
+u32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_byte, wintypes.DWORD]
+u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+u32.InvalidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
+u32.UpdateWindow.argtypes = [wintypes.HWND]
+u32.PeekMessageW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+u32.PeekMessageW.restype = wintypes.BOOL
+u32.TranslateMessage.argtypes = [ctypes.c_void_p]
+u32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 
-target_hwnd = None
-target_title = ""
+gdi.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi.CreateCompatibleDC.restype = wintypes.HDC
+gdi.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi.SelectObject.restype = wintypes.HGDIOBJ
+gdi.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         ctypes.c_int, wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+gdi.BitBlt.restype = wintypes.BOOL
+gdi.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, ctypes.c_uint, ctypes.c_uint,
+                            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+gdi.GetDIBits.restype = ctypes.c_int
+gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi.DeleteObject.restype = wintypes.BOOL
+gdi.DeleteDC.argtypes = [wintypes.HDC]
+gdi.DeleteDC.restype = wintypes.BOOL
 
-@ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-def find_wda(hwnd, _lp):
-    global target_hwnd, target_title
-    if not u32.IsWindowVisible(hwnd):
-        return True
-    val = wintypes.DWORD()
-    if not u32.GetWindowDisplayAffinity(hwnd, ctypes.byref(val)):
-        return True
-    if val.value not in (0x01, 0x11):
-        return True
-    buf = ctypes.create_unicode_buffer(256)
-    u32.GetWindowTextW(hwnd, buf, 256)
-    target_hwnd = int(hwnd)
-    target_title = buf.value
-    return False  # stop
+dwm.DwmRegisterThumbnail.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p)]
+dwm.DwmRegisterThumbnail.restype = ctypes.c_long
+dwm.DwmUnregisterThumbnail.argtypes = [ctypes.c_void_p]
+dwm.DwmUnregisterThumbnail.restype = ctypes.c_long
+dwm.DwmUpdateThumbnailProperties.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+dwm.DwmUpdateThumbnailProperties.restype = ctypes.c_long
 
-u32.EnumWindows(find_wda, 0)
-if not target_hwnd:
-    print("No WDA-protected window found. Run Parakeet AI first.")
-    sys.exit(1)
-
-r = wintypes.RECT()
-u32.GetWindowRect(target_hwnd, ctypes.byref(r))
-x, y, w, h = r.left, r.top, r.right - r.left, r.bottom - r.top
-print("Found WDA window: hwnd=%d  title='%s'  rect=(%d,%d,%d,%d)" % (
-    target_hwnd, target_title, x, y, w, h))
-
-# helper: check how many non-black pixels in BGRA buffer
-def check_pixels(buf, w, h, label):
-    total = w * h
-    nz = 0
-    for i in range(0, len(buf), 4):
-        if buf[i] or buf[i+1] or buf[i+2]:
-            nz += 1
-    pct = 100.0 * nz / total if total else 0
-    verdict = "HAS CONTENT" if pct > 5 else "BLACK (no content)"
-    print("  [%s] %d/%d non-black pixels (%.1f%%) — %s" % (label, nz, total, pct, verdict))
-    return pct > 5
-
-# ---------------------------------------------------------------------------
-# Test 1: BitBlt from screen DC (standard GDI) — should be BLACK (baseline)
-# ---------------------------------------------------------------------------
-print("\n--- Test 1: BitBlt from screen (GDI, standard) ---")
-hdc = u32.GetDC(None)
-hdc_mem = gdi.CreateCompatibleDC(hdc)
-bmp = gdi.CreateCompatibleBitmap(hdc, w, h)
-old = gdi.SelectObject(hdc_mem, bmp)
-gdi.BitBlt(hdc_mem, 0, 0, w, h, hdc, x, y, 0x00CC0020)
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x80000
+WS_EX_TRANSPARENT = 0x20
+WS_EX_TOOLWINDOW = 0x80
+WS_EX_NOREDIRECTIONBITMAP = 0x200000
+SRCCOPY = 0x00CC0020
 
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long),
@@ -83,165 +89,279 @@ class BITMAPINFOHEADER(ctypes.Structure):
                  ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wintypes.DWORD),
                  ("biClrImportant", wintypes.DWORD)]
 
+class MSG(ctypes.Structure):
+    _fields_ = [("hwnd", wintypes.HWND), ("message", ctypes.c_uint),
+                 ("wParam", wintypes.WPARAM), ("lParam", wintypes.LPARAM),
+                 ("time", wintypes.DWORD), ("pt", wintypes.POINT)]
+
+class DWM_THUMBNAIL_PROPERTIES(ctypes.Structure):
+    _fields_ = [("dwFlags", wintypes.DWORD), ("rcDestination", wintypes.RECT),
+                 ("rcSource", wintypes.RECT), ("opacity", ctypes.c_byte),
+                 ("fVisible", wintypes.BOOL), ("fSourceClientAreaOnly", wintypes.BOOL)]
+
+def check_pixels(buf, w, h, label):
+    total = w * h
+    if total == 0: return False
+    nz = 0
+    for i in range(0, min(len(buf), total * 4), 4):
+        if buf[i] or buf[i+1] or buf[i+2]:
+            nz += 1
+    pct = 100.0 * nz / total
+    verdict = "** HAS CONTENT **" if pct > 2 else "BLACK/EMPTY"
+    print("  [%s] %d/%d non-black (%.1f%%) -- %s" % (label, nz, total, pct, verdict))
+    return pct > 2
+
+def pump_messages(seconds=0.3):
+    msg = MSG()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+            u32.TranslateMessage(ctypes.byref(msg))
+            u32.DispatchMessageW(ctypes.byref(msg))
+        time.sleep(0.01)
+
+# --- Step 1: find target processes ---
+KEYWORDS = ["nicsial", "parakeet", "pmodule", "interview"]
+target_pids = set()
+all_wins = []
+
+@ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+def enum_all(hwnd, _lp):
+    cls = ctypes.create_unicode_buffer(256)
+    u32.GetClassNameW(hwnd, cls, 256)
+    title = ctypes.create_unicode_buffer(256)
+    u32.GetWindowTextW(hwnd, title, 256)
+    pid = wintypes.DWORD()
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    cn, tn = cls.value.lower(), title.value.lower()
+    for kw in KEYWORDS:
+        if kw in cn or kw in tn:
+            target_pids.add(pid.value)
+    all_wins.append((int(hwnd), pid.value, cls.value, title.value))
+    return True
+
+u32.EnumWindows(enum_all, 0)
+if not target_pids:
+    # Also check for WDA windows (any visibility)
+    for hw, pid, cls, title in all_wins:
+        wda = wintypes.DWORD()
+        u32.GetWindowDisplayAffinity(hw, ctypes.byref(wda))
+        if wda.value in (0x01, 0x11):
+            target_pids.add(pid)
+
+if not target_pids:
+    print("No target windows found. Run the app first.")
+    print("Searched for: %s and any WDA-protected window" % KEYWORDS)
+    sys.exit(1)
+
+# Collect all windows from target PIDs (including children)
+targets = []
+for hw, pid, cls, title in all_wins:
+    if pid not in target_pids:
+        continue
+    r = wintypes.RECT()
+    u32.GetWindowRect(hw, ctypes.byref(r))
+    w, h = r.right - r.left, r.bottom - r.top
+    wda = wintypes.DWORD()
+    u32.GetWindowDisplayAffinity(hw, ctypes.byref(wda))
+    ex = u32.GetWindowLongW(hw, GWL_EXSTYLE) & 0xFFFFFFFF
+    vis = u32.IsWindowVisible(hw)
+    targets.append((hw, cls, title, r.left, r.top, w, h, wda.value, ex, vis))
+
+# Also get child windows
+children = []
+@ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+def enum_ch(hwnd, _lp):
+    cls = ctypes.create_unicode_buffer(256)
+    u32.GetClassNameW(hwnd, cls, 256)
+    title = ctypes.create_unicode_buffer(256)
+    u32.GetWindowTextW(hwnd, title, 256)
+    r = wintypes.RECT()
+    u32.GetWindowRect(hwnd, ctypes.byref(r))
+    w, h = r.right - r.left, r.bottom - r.top
+    ex = u32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+    children.append((int(hwnd), cls.value, title.value, r.left, r.top, w, h, 0, ex, False))
+    return True
+
+for hw, cls, title, *_ in targets:
+    u32.EnumChildWindows(hw, enum_ch, 0)
+
+all_targets = targets + children
+print("Found %d target windows (PIDs: %s)\n" % (len(all_targets), list(target_pids)))
+
+# Find the best window to test (largest content window)
+best = None
+for t in all_targets:
+    hw, cls, title, sx, sy, w, h, wda, ex, vis = t
+    if w > 100 and h > 100:
+        if best is None or (w * h > best[5] * best[6]):
+            best = t
+    # Also consider WDA windows even if small
+    if wda and best is None:
+        best = t
+
+if best is None:
+    best = all_targets[0]
+
+hw, cls, title, sx, sy, w, h, wda, ex, vis = best
+# Use the content region (from the Chrome_WidgetWin_1 child or the main window)
+# Find largest child with "Chrome_WidgetWin" or content
+content_win = best
+for t in all_targets:
+    if "Chrome_WidgetWin_1" in t[1] and t[5] > 100 and t[6] > 100:
+        content_win = t
+        break
+    if "WRY_WEBVIEW" in t[1] and t[5] > 100:
+        content_win = t
+
+hw, cls, title, sx, sy, w, h, wda, ex, vis = content_win
+print("Testing on: hwnd=%d class=%s title='%s' %dx%d at (%d,%d)" % (hw, cls, title, w, h, sx, sy))
+print("WDA=0x%X  Visible=%s  NOREDIR=%s\n" % (wda, vis, bool(ex & WS_EX_NOREDIRECTIONBITMAP)))
+
+cw, ch = min(w, 500), min(h, 500)
 bmi = BITMAPINFOHEADER()
 bmi.biSize = ctypes.sizeof(bmi)
-bmi.biWidth = w
-bmi.biHeight = -h
+bmi.biWidth = cw
+bmi.biHeight = -ch
 bmi.biPlanes = 1
 bmi.biBitCount = 32
-buf1 = (ctypes.c_ubyte * (w * h * 4))()
-gdi.GetDIBits(hdc_mem, bmp, 0, h, buf1, ctypes.byref(bmi), 0)
-gdi.SelectObject(hdc_mem, old)
-gdi.DeleteObject(bmp)
-gdi.DeleteDC(hdc_mem)
-u32.ReleaseDC(None, hdc)
-check_pixels(buf1, w, h, "BitBlt screen")
 
-# ---------------------------------------------------------------------------
-# Test 2: PrintWindow (PW_RENDERFULLCONTENT) — may partially work
-# ---------------------------------------------------------------------------
-print("\n--- Test 2: PrintWindow (PW_RENDERFULLCONTENT) ---")
-u32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
-u32.PrintWindow.restype = wintypes.BOOL
-hdc2 = u32.GetDC(None)
-hdc_mem2 = gdi.CreateCompatibleDC(hdc2)
-bmp2 = gdi.CreateCompatibleBitmap(hdc2, w, h)
-old2 = gdi.SelectObject(hdc_mem2, bmp2)
-ok = u32.PrintWindow(target_hwnd, hdc_mem2, 0x2)  # PW_RENDERFULLCONTENT
-print("  PrintWindow returned:", ok)
-buf2 = (ctypes.c_ubyte * (w * h * 4))()
-gdi.GetDIBits(hdc_mem2, bmp2, 0, h, buf2, ctypes.byref(bmi), 0)
-gdi.SelectObject(hdc_mem2, old2)
-gdi.DeleteObject(bmp2)
-gdi.DeleteDC(hdc_mem2)
-u32.ReleaseDC(None, hdc2)
-check_pixels(buf2, w, h, "PrintWindow")
+# --- Test 1: BitBlt from screen (baseline, expected BLACK) ---
+print("=== Test 1: BitBlt from screen (baseline) ===")
+hdc = u32.GetDC(None)
+if hdc:
+    hdc_mem = gdi.CreateCompatibleDC(hdc)
+    bmp = gdi.CreateCompatibleBitmap(hdc, cw, ch)
+    old = gdi.SelectObject(hdc_mem, bmp)
+    gdi.BitBlt(hdc_mem, 0, 0, cw, ch, hdc, sx, sy, SRCCOPY)
+    buf = (ctypes.c_ubyte * (cw * ch * 4))()
+    gdi.GetDIBits(hdc_mem, bmp, 0, ch, buf, ctypes.byref(bmi), 0)
+    check_pixels(buf, cw, ch, "BitBlt screen")
+    gdi.SelectObject(hdc_mem, old)
+    gdi.DeleteObject(bmp)
+    gdi.DeleteDC(hdc_mem)
+    u32.ReleaseDC(None, hdc)
 
-# ---------------------------------------------------------------------------
-# Test 3: DWM Thumbnail → PrintWindow on our window
-# ---------------------------------------------------------------------------
-print("\n--- Test 3: DWM Thumbnail + PrintWindow ---")
-# Create a simple popup window (using "Static" class, no registration needed)
-host = u32.CreateWindowExW(
-    0x00080080,  # WS_EX_TOOLWINDOW | WS_EX_LAYERED
-    "Static", "MagTest",
-    0x80000000 | 0x10000000,  # WS_POPUP | WS_VISIBLE
-    x, y, w, h, None, None, None, None)
-if not host:
-    print("  Failed to create host window (err %d)" % ctypes.get_last_error())
-else:
-    # Make it semi-transparent so it's not fully opaque on screen
-    u32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_byte, wintypes.DWORD]
-    u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
-    u32.SetLayeredWindowAttributes(host, 0, 1, 0x02)  # LWA_ALPHA, nearly invisible
+# --- Test 2: DWM Thumbnail ---
+print("\n=== Test 2: DWM Thumbnail ===")
+# Try thumbnail on each target window (some may be too small)
+for t in all_targets:
+    thw, tcls, ttitle, tsx, tsy, tw, th, twda, tex, tvis = t
+    if tw < 100 or th < 100:
+        continue
+    print("  Thumbnail source: hwnd=%d %s '%s' %dx%d" % (thw, tcls[:30], ttitle[:30], tw, th))
+    tcw, tch = min(tw, 500), min(th, 500)
 
-    # Register DWM thumbnail
-    class DWM_THUMBNAIL_PROPERTIES(ctypes.Structure):
-        _fields_ = [("dwFlags", wintypes.DWORD), ("rcDestination", wintypes.RECT),
-                     ("rcSource", wintypes.RECT), ("opacity", ctypes.c_byte),
-                     ("fVisible", wintypes.BOOL), ("fSourceClientAreaOnly", wintypes.BOOL)]
+    host = u32.CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        "Static", "ThumbHost",
+        0x80000000 | 0x10000000,  # WS_POPUP | WS_VISIBLE
+        -2000, -2000, tcw, tch,  # off-screen
+        None, None, None, None)
+    if not host:
+        print("    CreateWindow failed")
+        continue
+    u32.SetLayeredWindowAttributes(host, 0, 255, 0x02)
 
     thumb = ctypes.c_void_p()
-    dwm.DwmRegisterThumbnail.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p)]
-    dwm.DwmRegisterThumbnail.restype = ctypes.c_long
-    hr = dwm.DwmRegisterThumbnail(host, target_hwnd, ctypes.byref(thumb))
+    hr = dwm.DwmRegisterThumbnail(host, thw, ctypes.byref(thumb))
     if hr != 0:
-        print("  DwmRegisterThumbnail failed: 0x%08X" % (hr & 0xFFFFFFFF))
-    else:
-        props = DWM_THUMBNAIL_PROPERTIES()
-        props.dwFlags = 0x1F  # DWM_TNP_RECTDESTINATION | VISIBLE | OPACITY | SOURCECLIENTAREAONLY | RECTSOURCE
-        props.rcDestination = wintypes.RECT(0, 0, w, h)
-        props.rcSource = wintypes.RECT(0, 0, w, h)
-        props.opacity = 255
-        props.fVisible = True
-        props.fSourceClientAreaOnly = False
-        dwm.DwmUpdateThumbnailProperties.argtypes = [ctypes.c_void_p, ctypes.POINTER(DWM_THUMBNAIL_PROPERTIES)]
-        dwm.DwmUpdateThumbnailProperties.restype = ctypes.c_long
-        hr2 = dwm.DwmUpdateThumbnailProperties(thumb, ctypes.byref(props))
-        print("  DwmUpdateThumbnailProperties: 0x%08X" % (hr2 & 0xFFFFFFFF))
+        print("    DwmRegisterThumbnail failed: 0x%08X" % (hr & 0xFFFFFFFF))
+        u32.DestroyWindow(host)
+        continue
 
-        # Let DWM render
-        time.sleep(0.2)
+    props = DWM_THUMBNAIL_PROPERTIES()
+    props.dwFlags = 0x1F
+    props.rcDestination = wintypes.RECT(0, 0, tcw, tch)
+    props.rcSource = wintypes.RECT(0, 0, tw, th)
+    props.opacity = 255
+    props.fVisible = True
+    props.fSourceClientAreaOnly = False
+    dwm.DwmUpdateThumbnailProperties(thumb, ctypes.byref(props))
 
-        # Capture our host window via PrintWindow
-        hdc3 = u32.GetDC(None)
-        hdc_mem3 = gdi.CreateCompatibleDC(hdc3)
-        bmp3 = gdi.CreateCompatibleBitmap(hdc3, w, h)
-        old3 = gdi.SelectObject(hdc_mem3, bmp3)
-        ok = u32.PrintWindow(host, hdc_mem3, 0x2)
-        print("  PrintWindow(host) returned:", ok)
-        buf3a = (ctypes.c_ubyte * (w * h * 4))()
-        gdi.GetDIBits(hdc_mem3, bmp3, 0, h, buf3a, ctypes.byref(bmi), 0)
-        check_pixels(buf3a, w, h, "DWM thumb → PrintWindow")
+    time.sleep(0.2)
+    pump_messages(0.2)
 
-        # Also try BitBlt from screen at the host window's position
-        gdi.BitBlt(hdc_mem3, 0, 0, w, h, hdc3, x, y, 0x00CC0020)
-        buf3b = (ctypes.c_ubyte * (w * h * 4))()
-        gdi.GetDIBits(hdc_mem3, bmp3, 0, h, buf3b, ctypes.byref(bmi), 0)
-        check_pixels(buf3b, w, h, "DWM thumb → BitBlt screen")
+    # Try BitBlt from the host window's screen position
+    hdc2 = u32.GetDC(None)
+    if hdc2:
+        hdc_mem2 = gdi.CreateCompatibleDC(hdc2)
+        bmp2 = gdi.CreateCompatibleBitmap(hdc2, tcw, tch)
+        old2 = gdi.SelectObject(hdc_mem2, bmp2)
+        # Get actual position of host
+        hr2 = wintypes.RECT()
+        u32.GetWindowRect(host, ctypes.byref(hr2))
+        gdi.BitBlt(hdc_mem2, 0, 0, tcw, tch, hdc2, hr2.left, hr2.top, SRCCOPY)
+        bmi2 = BITMAPINFOHEADER()
+        bmi2.biSize = ctypes.sizeof(bmi2)
+        bmi2.biWidth = tcw
+        bmi2.biHeight = -tch
+        bmi2.biPlanes = 1
+        bmi2.biBitCount = 32
+        buf2 = (ctypes.c_ubyte * (tcw * tch * 4))()
+        gdi.GetDIBits(hdc_mem2, bmp2, 0, tch, buf2, ctypes.byref(bmi2), 0)
+        check_pixels(buf2, tcw, tch, "DWM Thumb → BitBlt at host pos")
 
-        gdi.SelectObject(hdc_mem3, old3)
-        gdi.DeleteObject(bmp3)
-        gdi.DeleteDC(hdc_mem3)
-        u32.ReleaseDC(None, hdc3)
+        # Also try PrintWindow on the host (which shows the thumbnail)
+        ok = u32.PrintWindow(host, hdc_mem2, 0x2)
+        buf3 = (ctypes.c_ubyte * (tcw * tch * 4))()
+        gdi.GetDIBits(hdc_mem2, bmp2, 0, tch, buf3, ctypes.byref(bmi2), 0)
+        check_pixels(buf3, tcw, tch, "DWM Thumb → PrintWindow(host)")
 
-        dwm.DwmUnregisterThumbnail.argtypes = [ctypes.c_void_p]
-        dwm.DwmUnregisterThumbnail(thumb)
+        gdi.SelectObject(hdc_mem2, old2)
+        gdi.DeleteObject(bmp2)
+        gdi.DeleteDC(hdc_mem2)
+        u32.ReleaseDC(None, hdc2)
 
+    dwm.DwmUnregisterThumbnail(thumb)
     u32.DestroyWindow(host)
 
-# ---------------------------------------------------------------------------
-# Test 4: Magnification API
-# ---------------------------------------------------------------------------
-print("\n--- Test 4: Magnification API ---")
+# --- Test 3: Magnification API ---
+print("\n=== Test 3: Magnification API ===")
 try:
     mag = ctypes.WinDLL("magnification")
 except OSError:
-    print("  magnification.dll not found")
+    print("  magnification.dll not found — skipping")
     mag = None
 
 if mag:
     mag.MagInitialize.restype = wintypes.BOOL
     if not mag.MagInitialize():
-        print("  MagInitialize failed (err %d)" % ctypes.get_last_error())
+        print("  MagInitialize FAILED")
     else:
         print("  MagInitialize OK")
 
-        # Check if MagSetImageScalingCallback exists
-        has_callback = hasattr(mag, "MagSetImageScalingCallback")
-        print("  MagSetImageScalingCallback available:", has_callback)
+        has_cb = hasattr(mag, "MagSetImageScalingCallback")
+        print("  MagSetImageScalingCallback available: %s" % has_cb)
 
-        # Create host window
         mag_host = u32.CreateWindowExW(
-            0x00080088,  # WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             "Static", "MagHost",
-            0x80000000 | 0x10000000,  # WS_POPUP | WS_VISIBLE
-            0, 0, w, h, None, None, None, None)
-        u32.SetLayeredWindowAttributes(mag_host, 0, 1, 0x02)
+            0x80000000 | 0x10000000,
+            0, 0, cw, ch, None, None, None, None)
+        u32.SetLayeredWindowAttributes(mag_host, 0, 255, 0x02)
 
-        # Create Magnifier child
         mag_child = u32.CreateWindowExW(
             0, "Magnifier", "MagChild",
-            0x40000000 | 0x10000000,  # WS_CHILD | WS_VISIBLE
-            0, 0, w, h, mag_host, None, None, None)
+            0x40000000 | 0x10000000,
+            0, 0, cw, ch, mag_host, None, None, None)
 
         if not mag_child:
             print("  Failed to create Magnifier window (err %d)" % ctypes.get_last_error())
         else:
-            print("  Magnifier window created: hwnd=%d" % mag_child)
+            print("  Magnifier hwnd=%d" % mag_child)
 
-            # Set source to the target region
-            source = wintypes.RECT(x, y, x + w, y + h)
+            # Test on the content region
+            source = wintypes.RECT(sx, sy, sx + w, sy + h)
             mag.MagSetWindowSource.argtypes = [wintypes.HWND, wintypes.RECT]
             mag.MagSetWindowSource.restype = wintypes.BOOL
             ok = mag.MagSetWindowSource(mag_child, source)
-            print("  MagSetWindowSource:", ok)
+            print("  MagSetWindowSource (content region %d,%d %dx%d): %s" % (sx, sy, w, h, ok))
 
-            # Set callback if available
-            captured_data = [None]
-            captured_size = [0, 0]
+            captured = [None]
+            cap_size = [0, 0]
 
-            if has_callback:
+            if has_cb:
                 class GUID(ctypes.Structure):
                     _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
                                  ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
@@ -253,64 +373,52 @@ if mag:
                 @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, ctypes.c_void_p,
                                      MAGIMAGEHEADER, ctypes.c_void_p, MAGIMAGEHEADER,
                                      wintypes.RECT, wintypes.RECT, wintypes.HANDLE)
-                def mag_callback(hwnd, srcdata, srcheader, destdata, destheader,
-                                  unclipped, clipped, dirty):
+                def mag_cb(hwnd, srcdata, srcheader, destdata, destheader,
+                            unclipped, clipped, dirty):
                     sw, sh = srcheader.width, srcheader.height
                     stride = srcheader.stride
                     if sw > 0 and sh > 0 and srcdata:
                         nbytes = stride * sh
                         buf = (ctypes.c_ubyte * nbytes)()
                         ctypes.memmove(buf, srcdata, nbytes)
-                        captured_data[0] = buf
-                        captured_size[0] = sw
-                        captured_size[1] = sh
-                        print("  Callback fired: %dx%d stride=%d" % (sw, sh, stride))
+                        captured[0] = buf
+                        cap_size[0] = sw
+                        cap_size[1] = sh
+                        print("  ** Callback fired: %dx%d stride=%d **" % (sw, sh, stride))
                     return True
 
                 mag.MagSetImageScalingCallback.argtypes = [wintypes.HWND, ctypes.c_void_p]
                 mag.MagSetImageScalingCallback.restype = wintypes.BOOL
-                ok = mag.MagSetImageScalingCallback(mag_child, mag_callback)
-                print("  MagSetImageScalingCallback:", ok)
+                ok = mag.MagSetImageScalingCallback(mag_child, mag_cb)
+                print("  MagSetImageScalingCallback: %s" % ok)
 
-            # Force repaint
-            u32.InvalidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
             u32.InvalidateRect(mag_child, None, True)
-            u32.UpdateWindow.argtypes = [wintypes.HWND]
             u32.UpdateWindow(mag_child)
+            pump_messages(0.5)
 
-            # Pump messages
-            class MSG(ctypes.Structure):
-                _fields_ = [("hwnd", wintypes.HWND), ("message", ctypes.c_uint),
-                             ("wParam", wintypes.WPARAM), ("lParam", wintypes.LPARAM),
-                             ("time", wintypes.DWORD), ("pt", wintypes.POINT)]
-            msg = MSG()
-            deadline = time.monotonic() + 0.5
-            while time.monotonic() < deadline:
-                while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
-                    u32.TranslateMessage(ctypes.byref(msg))
-                    u32.DispatchMessageW(ctypes.byref(msg))
-                time.sleep(0.01)
-
-            if captured_data[0]:
-                cw, ch = captured_size
-                check_pixels(captured_data[0], cw, ch, "Mag callback")
+            if captured[0]:
+                check_pixels(captured[0], cap_size[0], cap_size[1], "Mag callback")
             else:
-                print("  Callback did NOT fire — trying PrintWindow on Magnifier window")
-                hdc4 = u32.GetDC(None)
+                print("  Callback did not fire")
+
+            # Also try PrintWindow on the Magnifier child
+            hdc4 = u32.GetDC(None)
+            if hdc4:
                 hdc_mem4 = gdi.CreateCompatibleDC(hdc4)
-                bmp4 = gdi.CreateCompatibleBitmap(hdc4, w, h)
+                bmp4 = gdi.CreateCompatibleBitmap(hdc4, cw, ch)
                 old4 = gdi.SelectObject(hdc_mem4, bmp4)
                 ok = u32.PrintWindow(mag_child, hdc_mem4, 0x2)
-                print("  PrintWindow(mag_child) returned:", ok)
-                buf4 = (ctypes.c_ubyte * (w * h * 4))()
-                gdi.GetDIBits(hdc_mem4, bmp4, 0, h, buf4, ctypes.byref(bmi), 0)
-                check_pixels(buf4, w, h, "Mag → PrintWindow")
+                buf4 = (ctypes.c_ubyte * (cw * ch * 4))()
+                gdi.GetDIBits(hdc_mem4, bmp4, 0, ch, buf4, ctypes.byref(bmi), 0)
+                check_pixels(buf4, cw, ch, "Mag → PrintWindow")
 
-                # Also try BitBlt from screen at Magnifier position
-                gdi.BitBlt(hdc_mem4, 0, 0, w, h, hdc4, 0, 0, 0x00CC0020)
-                buf4b = (ctypes.c_ubyte * (w * h * 4))()
-                gdi.GetDIBits(hdc_mem4, bmp4, 0, h, buf4b, ctypes.byref(bmi), 0)
-                check_pixels(buf4b, w, h, "Mag → BitBlt screen")
+                # BitBlt from screen where mag_host sits
+                rh = wintypes.RECT()
+                u32.GetWindowRect(mag_host, ctypes.byref(rh))
+                gdi.BitBlt(hdc_mem4, 0, 0, cw, ch, hdc4, rh.left, rh.top, SRCCOPY)
+                buf5 = (ctypes.c_ubyte * (cw * ch * 4))()
+                gdi.GetDIBits(hdc_mem4, bmp4, 0, ch, buf5, ctypes.byref(bmi), 0)
+                check_pixels(buf5, cw, ch, "Mag → BitBlt screen")
 
                 gdi.SelectObject(hdc_mem4, old4)
                 gdi.DeleteObject(bmp4)
@@ -321,33 +429,35 @@ if mag:
         u32.DestroyWindow(mag_host)
         mag.MagUninitialize()
 
-# ---------------------------------------------------------------------------
-# Test 5: BitBlt from WINDOW DC (not screen DC) — reads window's own DC
-# ---------------------------------------------------------------------------
-print("\n--- Test 5: BitBlt from window DC (GetDC(hwnd)) ---")
-hdc5 = u32.GetDC(target_hwnd)
-if not hdc5:
-    print("  GetDC(target) failed")
-else:
-    hdc_mem5 = gdi.CreateCompatibleDC(hdc5)
-    bmp5 = gdi.CreateCompatibleBitmap(hdc5, w, h)
-    old5 = gdi.SelectObject(hdc_mem5, bmp5)
-    gdi.BitBlt(hdc_mem5, 0, 0, w, h, hdc5, 0, 0, 0x00CC0020)
-    buf5 = (ctypes.c_ubyte * (w * h * 4))()
-    bmi5 = BITMAPINFOHEADER()
-    bmi5.biSize = ctypes.sizeof(bmi5)
-    bmi5.biWidth = w
-    bmi5.biHeight = -h
-    bmi5.biPlanes = 1
-    bmi5.biBitCount = 32
-    gdi.GetDIBits(hdc_mem5, bmp5, 0, h, buf5, ctypes.byref(bmi5), 0)
-    gdi.SelectObject(hdc_mem5, old5)
-    gdi.DeleteObject(bmp5)
-    gdi.DeleteDC(hdc_mem5)
-    u32.ReleaseDC(target_hwnd, hdc5)
-    check_pixels(buf5, w, h, "Window DC BitBlt")
+# --- Test 4: Also try on the full screen region where the app is ---
+print("\n=== Test 4: Full screen capture at app position ===")
+# Use the largest overlay window position
+for t in all_targets:
+    thw, tcls, ttitle, tsx, tsy, tw, th, twda, tex, tvis = t
+    if tw < 400 and th < 400:
+        continue
+    print("  Window: hwnd=%d %s %dx%d at (%d,%d)" % (thw, tcls[:30], tw, th, tsx, tsy))
+    tcw, tch = min(tw, 500), min(th, 500)
+    hdc = u32.GetDC(None)
+    if hdc:
+        hdc_mem = gdi.CreateCompatibleDC(hdc)
+        bmp = gdi.CreateCompatibleBitmap(hdc, tcw, tch)
+        old = gdi.SelectObject(hdc_mem, bmp)
+        gdi.BitBlt(hdc_mem, 0, 0, tcw, tch, hdc, tsx, tsy, 0x40CC0020)
+        bmi_t = BITMAPINFOHEADER()
+        bmi_t.biSize = ctypes.sizeof(bmi_t)
+        bmi_t.biWidth = tcw
+        bmi_t.biHeight = -tch
+        bmi_t.biPlanes = 1
+        bmi_t.biBitCount = 32
+        buf_t = (ctypes.c_ubyte * (tcw * tch * 4))()
+        gdi.GetDIBits(hdc_mem, bmp, 0, tch, buf_t, ctypes.byref(bmi_t), 0)
+        check_pixels(buf_t, tcw, tch, "Screen BitBlt+CAPTUREBLT at (%d,%d)" % (tsx, tsy))
+        gdi.SelectObject(hdc_mem, old)
+        gdi.DeleteObject(bmp)
+        gdi.DeleteDC(hdc_mem)
+        u32.ReleaseDC(None, hdc)
 
-print("\n=== SUMMARY ===")
-print("If any test above says 'HAS CONTENT', that method can capture")
-print("WDA-protected windows without removing WDA.")
-print("Look for 'DWM thumb → BitBlt screen' or 'Mag callback' as the best options.")
+print("\n=== DONE ===")
+print("If 'Mag callback' or 'DWM Thumb' shows CONTENT, we have a capture path.")
+print("If everything is BLACK, the app uses hardware overlay — needs a driver-level solution.")
