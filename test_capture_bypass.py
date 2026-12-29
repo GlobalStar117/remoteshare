@@ -257,7 +257,7 @@ for t in all_targets:
         "Static", "ThumbHost",
         0x80000000 | 0x10000000,  # WS_POPUP | WS_VISIBLE
         -2000, -2000, tcw, tch,  # off-screen
-        None, None, None, None)
+        0, 0, 0, 0)
     if not host:
         print("    CreateWindow failed")
         continue
@@ -338,13 +338,13 @@ if mag:
             WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             "Static", "MagHost",
             0x80000000 | 0x10000000,
-            0, 0, cw, ch, None, None, None, None)
+            0, 0, cw, ch, 0, 0, 0, 0)
         u32.SetLayeredWindowAttributes(mag_host, 0, 255, 0x02)
 
         mag_child = u32.CreateWindowExW(
             0, "Magnifier", "MagChild",
             0x40000000 | 0x10000000,
-            0, 0, cw, ch, mag_host, None, None, None)
+            0, 0, cw, ch, mag_host, 0, 0, 0)
 
         if not mag_child:
             print("  Failed to create Magnifier window (err %d)" % ctypes.get_last_error())
