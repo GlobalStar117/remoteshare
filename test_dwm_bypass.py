@@ -59,6 +59,23 @@ class D3D11_MAPPED_SUBRESOURCE(ctypes.Structure):
         ("DepthPitch", ctypes.c_uint),
     ]
 
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long),
+        ("biHeight", ctypes.c_long), ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", ctypes.c_long),
+        ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+class RGBQUAD(ctypes.Structure):
+    _fields_ = [("rgbBlue", ctypes.c_ubyte), ("rgbGreen", ctypes.c_ubyte),
+                ("rgbRed", ctypes.c_ubyte), ("rgbReserved", ctypes.c_ubyte)]
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", RGBQUAD * 1)]
+
 # ==================== GUIDs ====================
 IID_IDXGIFactory = GUID(0x7B7166EC, 0x21C7, 0x44AE,
                         (ctypes.c_ubyte * 8)(0xB2, 0x1A, 0xC9, 0xAE, 0x32, 0x1A, 0xE3, 0x69))
@@ -740,6 +757,13 @@ def main():
                                 print(f"        DWM: {info['width']}x{info['height']}  "
                                       f"non-black={info['non_black_pct']}%  non-white={info['non_white_pct']}%  "
                                       f"unique={info['unique_colors']}")
+                                if info['unique_colors'] > 5:
+                                    save_dir = os.path.dirname(os.path.abspath(__file__))
+                                    cls = c['class_name'].replace(' ', '_')[:20]
+                                    png_path = os.path.join(save_dir, f"child_{cls}_0x{c['hwnd']:08X}.png")
+                                    ok, msg = dwm_capture_save(c['hwnd'], device_ptr, context_ptr, png_path)
+                                    if ok:
+                                        print(f"        >>> SAVED: {png_path}")
 
         # Step 7: Test on a normal visible window to verify the API works at all
         print("\n[7] Testing DWM capture on a normal (unprotected) window for comparison...")
