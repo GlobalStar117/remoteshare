@@ -1,27 +1,57 @@
-"""Test capture methods on LAYERED/TRANSPARENT windows (not WDA-based protection)."""
+"""Find ALL windows from interview-assistant apps and test capture methods."""
 import ctypes
 from ctypes import wintypes
 import sys, time
 
 u32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+# --- set argtypes/restypes for everything ---
 u32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM), wintypes.LPARAM]
+u32.EnumWindows.restype = wintypes.BOOL
+u32.EnumChildWindows.argtypes = [wintypes.HWND, ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM), wintypes.LPARAM]
+u32.EnumChildWindows.restype = wintypes.BOOL
 u32.IsWindowVisible.argtypes = [wintypes.HWND]
+u32.IsWindowVisible.restype = wintypes.BOOL
 u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+u32.GetWindowTextW.restype = ctypes.c_int
 u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+u32.GetClassNameW.restype = ctypes.c_int
 u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+u32.GetWindowRect.restype = wintypes.BOOL
 u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+u32.GetWindowLongW.restype = ctypes.c_long
+u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+u32.GetWindowThreadProcessId.restype = wintypes.DWORD
 u32.GetLayeredWindowAttributes.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
                                             ctypes.POINTER(ctypes.c_byte), ctypes.POINTER(wintypes.DWORD)]
 u32.GetLayeredWindowAttributes.restype = wintypes.BOOL
+u32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+u32.GetWindowDisplayAffinity.restype = wintypes.BOOL
 u32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
 u32.PrintWindow.restype = wintypes.BOOL
 u32.GetDC.argtypes = [wintypes.HWND]
 u32.GetDC.restype = wintypes.HDC
 u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
-u32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-u32.GetWindowDisplayAffinity.restype = wintypes.BOOL
+u32.ReleaseDC.restype = ctypes.c_int
+
+gdi.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi.CreateCompatibleDC.restype = wintypes.HDC
+gdi.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi.SelectObject.restype = wintypes.HGDIOBJ
+gdi.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         ctypes.c_int, wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+gdi.BitBlt.restype = wintypes.BOOL
+gdi.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, ctypes.c_uint, ctypes.c_uint,
+                            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+gdi.GetDIBits.restype = ctypes.c_int
+gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi.DeleteObject.restype = wintypes.BOOL
+gdi.DeleteDC.argtypes = [wintypes.HDC]
+gdi.DeleteDC.restype = wintypes.BOOL
 
 WS_EX_LAYERED = 0x80000
 WS_EX_TRANSPARENT = 0x20
@@ -31,37 +61,6 @@ GWL_EXSTYLE = -20
 GWL_STYLE = -16
 LWA_COLORKEY = 0x01
 LWA_ALPHA = 0x02
-
-# --- Find the target window ---
-target = None
-targets = []
-
-@ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-def find_cb(hwnd, _lp):
-    if not u32.IsWindowVisible(hwnd):
-        return True
-    cls = ctypes.create_unicode_buffer(256)
-    u32.GetClassNameW(hwnd, cls, 256)
-    title = ctypes.create_unicode_buffer(256)
-    u32.GetWindowTextW(hwnd, title, 256)
-    ex = u32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    is_layered = bool(ex & WS_EX_LAYERED)
-    is_transparent = bool(ex & WS_EX_TRANSPARENT)
-    is_tool = bool(ex & WS_EX_TOOLWINDOW)
-    # Look for suspicious windows: layered+transparent, or matching nicsial/parakeet
-    cn = cls.value.lower()
-    tn = title.value.lower()
-    if ("nicsial" in cn or "nicsial" in tn or "parakeet" in cn or "parakeet" in tn or
-        "pmodule" in tn or (is_layered and is_transparent)):
-        targets.append((int(hwnd), cls.value, title.value, ex))
-    return True
-
-u32.EnumWindows(find_cb, 0)
-if not targets:
-    print("No LAYERED+TRANSPARENT or nicsial/parakeet windows found.")
-    sys.exit(1)
-
-print("Found %d candidate window(s):\n" % len(targets))
 
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long),
@@ -73,61 +72,127 @@ class BITMAPINFOHEADER(ctypes.Structure):
 
 def check_pixels(buf, w, h, label):
     total = w * h
+    if total == 0:
+        return False
     nz = 0
-    for i in range(0, len(buf), 4):
+    for i in range(0, min(len(buf), total * 4), 4):
         if buf[i] or buf[i+1] or buf[i+2]:
             nz += 1
-    pct = 100.0 * nz / total if total else 0
+    pct = 100.0 * nz / total
     verdict = "HAS CONTENT" if pct > 2 else "BLACK/EMPTY"
-    print("    [%s] %d/%d non-black (%.1f%%) — %s" % (label, nz, total, pct, verdict))
+    print("    [%s] %d/%d non-black (%.1f%%) -- %s" % (label, nz, total, pct, verdict))
     return pct > 2
 
-for hwnd, cls, title, ex in targets:
-    flags = []
-    if ex & WS_EX_LAYERED: flags.append("LAYERED")
-    if ex & WS_EX_TRANSPARENT: flags.append("TRANSPARENT")
-    if ex & WS_EX_TOOLWINDOW: flags.append("TOOL")
-    if ex & WS_EX_NOREDIRECTIONBITMAP: flags.append("NOREDIR")
+# ---- Step 1: Find target PIDs (nicsial, parakeet, pmodule) ----
+target_pids = set()
+target_keywords = ["nicsial", "parakeet", "pmodule", "interview"]
+all_windows = []
 
+@ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+def enum_all(hwnd, _lp):
+    cls = ctypes.create_unicode_buffer(256)
+    u32.GetClassNameW(hwnd, cls, 256)
+    title = ctypes.create_unicode_buffer(256)
+    u32.GetWindowTextW(hwnd, title, 256)
+    pid = wintypes.DWORD()
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    vis = u32.IsWindowVisible(hwnd)
+    cn = cls.value.lower()
+    tn = title.value.lower()
+    for kw in target_keywords:
+        if kw in cn or kw in tn:
+            target_pids.add(pid.value)
+    all_windows.append((int(hwnd), pid.value, bool(vis), cls.value, title.value))
+    return True
+
+u32.EnumWindows(enum_all, 0)
+
+if not target_pids:
+    print("No windows matching %s found." % target_keywords)
+    print("\nAll visible windows:")
+    for hwnd, pid, vis, cls, title in all_windows:
+        if vis and title:
+            print("  hwnd=%-8d pid=%-6d class=%-40s %s" % (hwnd, pid, cls[:40], title[:60]))
+    sys.exit(1)
+
+print("Target PIDs: %s\n" % list(target_pids))
+
+# ---- Step 2: List ALL windows from those PIDs (including invisible, untitled, children) ----
+print("ALL windows from target processes:")
+print("%-10s %-6s %-4s %-8s %-40s %s" % ("HWND", "VIS", "SIZE", "EXSTYLE", "CLASS", "TITLE"))
+print("-" * 120)
+
+pid_windows = []
+for hwnd, pid, vis, cls, title in all_windows:
+    if pid in target_pids:
+        r = wintypes.RECT()
+        u32.GetWindowRect(hwnd, ctypes.byref(r))
+        w, h = r.right - r.left, r.bottom - r.top
+        ex = u32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+        flags = []
+        if ex & WS_EX_LAYERED: flags.append("LAY")
+        if ex & WS_EX_TRANSPARENT: flags.append("TRN")
+        if ex & WS_EX_TOOLWINDOW: flags.append("TOOL")
+        if ex & WS_EX_NOREDIRECTIONBITMAP: flags.append("NOREDIR")
+        wda = wintypes.DWORD()
+        u32.GetWindowDisplayAffinity(hwnd, ctypes.byref(wda))
+        if wda.value: flags.append("WDA=0x%X" % wda.value)
+        sz = "%dx%d" % (w, h)
+        print("%-10d %-6s %-8s %-40s %-40s %s" % (
+            hwnd, "Y" if vis else "N", sz, ",".join(flags) if flags else "-", cls[:40], title[:40]))
+        pid_windows.append((hwnd, pid, vis, cls, title, r.left, r.top, w, h, ex, wda.value))
+
+# Also enumerate child windows of each found window
+child_windows = []
+@ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+def enum_children(hwnd, parent):
+    cls = ctypes.create_unicode_buffer(256)
+    u32.GetClassNameW(hwnd, cls, 256)
+    title = ctypes.create_unicode_buffer(256)
+    u32.GetWindowTextW(hwnd, title, 256)
     r = wintypes.RECT()
     u32.GetWindowRect(hwnd, ctypes.byref(r))
-    x, y, w, h = r.left, r.top, r.right - r.left, r.bottom - r.top
+    w, h = r.right - r.left, r.bottom - r.top
+    vis = u32.IsWindowVisible(hwnd)
+    ex = u32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+    flags = []
+    if ex & WS_EX_LAYERED: flags.append("LAY")
+    if ex & WS_EX_TRANSPARENT: flags.append("TRN")
+    if ex & WS_EX_NOREDIRECTIONBITMAP: flags.append("NOREDIR")
+    sz = "%dx%d" % (w, h)
+    print("  child %-8d %-6s %-8s %-40s %-40s %s" % (
+        int(hwnd), "Y" if vis else "N", sz, ",".join(flags) if flags else "-", cls.value[:40], title.value[:40]))
+    child_windows.append((int(hwnd), vis, cls.value, title.value, r.left, r.top, w, h, ex))
+    return True
 
-    wda = wintypes.DWORD()
-    u32.GetWindowDisplayAffinity(hwnd, ctypes.byref(wda))
-    wda_names = {0: "NONE", 1: "MONITOR", 0x11: "EXCLUDEFROMCAPTURE"}
+print("\nChild windows:")
+for hwnd, pid, vis, cls, title, *_ in pid_windows:
+    u32.EnumChildWindows(hwnd, enum_children, hwnd)
 
-    print("=" * 70)
-    print("HWND: %d  Class: %s" % (hwnd, cls))
-    print("Title: %s" % title)
-    print("Pos: (%d, %d)  Size: %dx%d" % (x, y, w, h))
-    print("ExStyle: 0x%08X [%s]" % (ex, ", ".join(flags)))
-    print("WDA: 0x%X (%s)" % (wda.value, wda_names.get(wda.value, "unknown")))
+if not child_windows:
+    print("  (none)")
 
-    # Check layered attributes
-    crkey = wintypes.DWORD()
-    alpha = ctypes.c_byte()
-    lwa_flags = wintypes.DWORD()
-    if u32.GetLayeredWindowAttributes(hwnd, ctypes.byref(crkey), ctypes.byref(alpha), ctypes.byref(lwa_flags)):
-        parts = []
-        if lwa_flags.value & LWA_COLORKEY:
-            parts.append("ColorKey=0x%06X" % crkey.value)
-        if lwa_flags.value & LWA_ALPHA:
-            parts.append("Alpha=%d" % (alpha.value & 0xFF))
-        print("LayeredAttrs: %s" % (", ".join(parts) if parts else "none set"))
-    else:
-        print("LayeredAttrs: uses UpdateLayeredWindow (per-pixel alpha)")
+# ---- Step 3: Capture tests on windows > 32x32 ----
+print("\n" + "=" * 70)
+print("CAPTURE TESTS (windows > 32x32 only)")
+print("=" * 70)
 
-    # Check window style
-    style = u32.GetWindowLongW(hwnd, GWL_STYLE)
-    print("Style: 0x%08X" % style)
+test_wins = [(hw, x, y, w, h, cls, title, wda_val)
+             for hw, pid, vis, cls, title, x, y, w, h, ex, wda_val in pid_windows
+             if w > 32 and h > 32]
+# add large child windows
+for hw, vis, cls, title, x, y, w, h, ex in child_windows:
+    if w > 32 and h > 32:
+        test_wins.append((hw, x, y, w, h, cls, title, 0))
 
-    if w <= 0 or h <= 0:
-        print("  Window has zero size, skipping capture tests\n")
-        continue
+if not test_wins:
+    print("\nNo windows larger than 32x32 found from target processes.")
+    print("The app may render via DirectComposition overlay without a standard window.")
+    sys.exit(0)
 
-    # Cap capture size for speed
+for hwnd, sx, sy, w, h, cls, title, wda_val in test_wins:
     cw, ch = min(w, 400), min(h, 400)
+    print("\n--- hwnd=%d  class=%s  title=%s  %dx%d ---" % (hwnd, cls[:30], title[:30], w, h))
 
     bmi = BITMAPINFOHEADER()
     bmi.biSize = ctypes.sizeof(bmi)
@@ -136,52 +201,44 @@ for hwnd, cls, title, ex in targets:
     bmi.biPlanes = 1
     bmi.biBitCount = 32
 
-    print("\n  Capture tests (using %dx%d region):" % (cw, ch))
-
-    # Test 1: BitBlt from screen DC
+    # Test A: BitBlt from screen
     hdc = u32.GetDC(None)
-    hdc_mem = gdi.CreateCompatibleDC(hdc)
-    bmp = gdi.CreateCompatibleBitmap(hdc, cw, ch)
-    old = gdi.SelectObject(hdc_mem, bmp)
-    gdi.BitBlt(hdc_mem, 0, 0, cw, ch, hdc, x, y, 0x40CC0020)  # SRCCOPY | CAPTUREBLT
-    buf = (ctypes.c_ubyte * (cw * ch * 4))()
-    gdi.GetDIBits(hdc_mem, bmp, 0, ch, buf, ctypes.byref(bmi), 0)
-    check_pixels(buf, cw, ch, "BitBlt screen (CAPTUREBLT)")
+    if hdc:
+        hdc_mem = gdi.CreateCompatibleDC(hdc)
+        bmp = gdi.CreateCompatibleBitmap(hdc, cw, ch)
+        old = gdi.SelectObject(hdc_mem, bmp)
+        gdi.BitBlt(hdc_mem, 0, 0, cw, ch, hdc, sx, sy, 0x40CC0020)
+        buf = (ctypes.c_ubyte * (cw * ch * 4))()
+        gdi.GetDIBits(hdc_mem, bmp, 0, ch, buf, ctypes.byref(bmi), 0)
+        check_pixels(buf, cw, ch, "BitBlt screen")
+        gdi.SelectObject(hdc_mem, old)
+        gdi.DeleteObject(bmp)
+        gdi.DeleteDC(hdc_mem)
+        u32.ReleaseDC(None, hdc)
 
-    # Test 1b: BitBlt from screen DC (plain SRCCOPY)
-    gdi.BitBlt(hdc_mem, 0, 0, cw, ch, hdc, x, y, 0x00CC0020)  # SRCCOPY only
-    buf1b = (ctypes.c_ubyte * (cw * ch * 4))()
-    gdi.GetDIBits(hdc_mem, bmp, 0, ch, buf1b, ctypes.byref(bmi), 0)
-    check_pixels(buf1b, cw, ch, "BitBlt screen (SRCCOPY)")
-
-    gdi.SelectObject(hdc_mem, old)
-    gdi.DeleteObject(bmp)
-    gdi.DeleteDC(hdc_mem)
-    u32.ReleaseDC(None, hdc)
-
-    # Test 2: PrintWindow
+    # Test B: PrintWindow (PW_RENDERFULLCONTENT)
     hdc2 = u32.GetDC(None)
-    hdc_mem2 = gdi.CreateCompatibleDC(hdc2)
-    bmp2 = gdi.CreateCompatibleBitmap(hdc2, cw, ch)
-    old2 = gdi.SelectObject(hdc_mem2, bmp2)
-    ok = u32.PrintWindow(hwnd, hdc_mem2, 0x2)  # PW_RENDERFULLCONTENT
-    buf2 = (ctypes.c_ubyte * (cw * ch * 4))()
-    gdi.GetDIBits(hdc_mem2, bmp2, 0, ch, buf2, ctypes.byref(bmi), 0)
-    print("    PrintWindow returned:", ok)
-    check_pixels(buf2, cw, ch, "PrintWindow (PW_RENDERFULLCONTENT)")
+    if hdc2:
+        hdc_mem2 = gdi.CreateCompatibleDC(hdc2)
+        bmp2 = gdi.CreateCompatibleBitmap(hdc2, cw, ch)
+        old2 = gdi.SelectObject(hdc_mem2, bmp2)
+        ok = u32.PrintWindow(hwnd, hdc_mem2, 0x2)
+        buf2 = (ctypes.c_ubyte * (cw * ch * 4))()
+        gdi.GetDIBits(hdc_mem2, bmp2, 0, ch, buf2, ctypes.byref(bmi), 0)
+        check_pixels(buf2, cw, ch, "PrintWindow (full)")
 
-    # Test 2b: PrintWindow (flag 0 — basic)
-    ok2 = u32.PrintWindow(hwnd, hdc_mem2, 0x0)
-    buf2b = (ctypes.c_ubyte * (cw * ch * 4))()
-    gdi.GetDIBits(hdc_mem2, bmp2, 0, ch, buf2b, ctypes.byref(bmi), 0)
-    check_pixels(buf2b, cw, ch, "PrintWindow (basic)")
+        # Test B2: PrintWindow (basic)
+        ok2 = u32.PrintWindow(hwnd, hdc_mem2, 0x0)
+        buf2b = (ctypes.c_ubyte * (cw * ch * 4))()
+        gdi.GetDIBits(hdc_mem2, bmp2, 0, ch, buf2b, ctypes.byref(bmi), 0)
+        check_pixels(buf2b, cw, ch, "PrintWindow (basic)")
 
-    gdi.SelectObject(hdc_mem2, old2)
-    gdi.DeleteObject(bmp2)
-    gdi.DeleteDC(hdc_mem2)
-    u32.ReleaseDC(None, hdc2)
+        gdi.SelectObject(hdc_mem2, old2)
+        gdi.DeleteObject(bmp2)
+        gdi.DeleteDC(hdc_mem2)
+        u32.ReleaseDC(None, hdc2)
 
-    # Test 3: BitBlt from window DC
+    # Test C: Window DC
     hdc3 = u32.GetDC(hwnd)
     if hdc3:
         hdc_mem3 = gdi.CreateCompatibleDC(hdc3)
@@ -196,18 +253,10 @@ for hwnd, cls, title, ex in targets:
         bmi3.biPlanes = 1
         bmi3.biBitCount = 32
         gdi.GetDIBits(hdc_mem3, bmp3, 0, ch, buf3, ctypes.byref(bmi3), 0)
-        check_pixels(buf3, cw, ch, "Window DC BitBlt")
+        check_pixels(buf3, cw, ch, "Window DC")
         gdi.SelectObject(hdc_mem3, old3)
         gdi.DeleteObject(bmp3)
         gdi.DeleteDC(hdc_mem3)
         u32.ReleaseDC(hwnd, hdc3)
-    else:
-        print("    GetDC(hwnd) failed")
 
-    print()
-
-print("\n=== SUMMARY ===")
-print("If 'BitBlt screen' shows BLACK but the window is visible on your")
-print("monitor, the app uses a technique that bypasses screen capture.")
-print("If 'PrintWindow' or 'Window DC' shows CONTENT, we can use those")
-print("methods to capture the window even when screen capture can't see it.")
+print("\n=== DONE ===")
