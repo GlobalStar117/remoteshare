@@ -832,15 +832,16 @@ DXGI_WANTED = IS_WIN          # --capture gdi turns it off
 REVEAL_PROTECTED = IS_WIN     # on by default on Windows; --no-reveal-protected turns it off
 
 # ---------------------------------------------------------------------------
-# Reveal capture-protected windows (clear WDA via remote thread injection)
+# Reveal capture-protected windows
 # ---------------------------------------------------------------------------
 # DXGI/GDI screen capture respects WDA_EXCLUDEFROMCAPTURE — protected windows
-# appear black.  SetWindowDisplayAffinity can only be called from the owning
-# process, so we inject a tiny stub into each target process via
-# CreateRemoteThread that calls SetWindowDisplayAffinity(hwnd, WDA_NONE).
-# Once cleared, DXGI captures the window normally (including D3D content).
-# A background thread re-scans every 2 s to catch new windows or apps that
-# re-set the flag.
+# appear black.  Strategy:
+#   1. Try injection (CreateRemoteThread → SetWindowDisplayAffinity(hwnd, 0))
+#      so DXGI captures the full D3D content.
+#   2. If injection fails (AV, protected process, 32-bit), fall back to
+#      PrintWindow(PW_RENDERFULLCONTENT) compositing — shows at least the
+#      GDI-rendered parts.
+# A background thread re-scans every 2 s.
 
 _reveal_stop = None
 
@@ -851,6 +852,7 @@ if IS_WIN:
 
     _u32 = _ct.WinDLL("user32", use_last_error=True)
     _k32 = _ct.WinDLL("kernel32", use_last_error=True)
+    _gdi = _ct.WinDLL("gdi32", use_last_error=True)
     _u32.EnumWindows.argtypes = [
         _ct.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM), _wt.LPARAM]
     _u32.EnumWindows.restype = _wt.BOOL
@@ -860,19 +862,43 @@ if IS_WIN:
     _u32.IsWindowVisible.restype = _wt.BOOL
     _u32.IsIconic.argtypes = [_wt.HWND]
     _u32.IsIconic.restype = _wt.BOOL
+    _u32.GetWindowRect.argtypes = [_wt.HWND, _ct.POINTER(_wt.RECT)]
+    _u32.GetWindowRect.restype = _wt.BOOL
     _u32.GetWindowThreadProcessId.argtypes = [_wt.HWND, _ct.POINTER(_wt.DWORD)]
     _u32.GetWindowThreadProcessId.restype = _wt.DWORD
+    _u32.PrintWindow.argtypes = [_wt.HWND, _wt.HDC, _wt.UINT]
+    _u32.PrintWindow.restype = _wt.BOOL
+    _u32.GetDC.argtypes = [_wt.HWND]
+    _u32.GetDC.restype = _wt.HDC
+    _u32.ReleaseDC.argtypes = [_wt.HWND, _wt.HDC]
+    _u32.ReleaseDC.restype = _ct.c_int
+    _gdi.CreateCompatibleDC.argtypes = [_wt.HDC]
+    _gdi.CreateCompatibleDC.restype = _wt.HDC
+    _gdi.CreateCompatibleBitmap.argtypes = [_wt.HDC, _ct.c_int, _ct.c_int]
+    _gdi.CreateCompatibleBitmap.restype = _wt.HBITMAP
+    _gdi.SelectObject.argtypes = [_wt.HDC, _wt.HGDIOBJ]
+    _gdi.SelectObject.restype = _wt.HGDIOBJ
+    _gdi.DeleteObject.argtypes = [_wt.HGDIOBJ]
+    _gdi.DeleteObject.restype = _wt.BOOL
+    _gdi.DeleteDC.argtypes = [_wt.HDC]
+    _gdi.DeleteDC.restype = _wt.BOOL
+    _gdi.GetDIBits.argtypes = [
+        _wt.HDC, _wt.HBITMAP, _wt.UINT, _wt.UINT,
+        _ct.c_void_p, _ct.c_void_p, _wt.UINT]
+    _gdi.GetDIBits.restype = _ct.c_int
     _WDA_EXCLUDE = 0x11
+    _PW_RENDERFULLCONTENT = 0x02
 
     _PROCESS_ALL_ACCESS = 0x001F0FFF
     _MEM_COMMIT = 0x1000
     _MEM_RESERVE = 0x2000
     _MEM_RELEASE = 0x8000
     _PAGE_EXECUTE_READWRITE = 0x40
-    _INFINITE = 0xFFFFFFFF
 
     _k32.OpenProcess.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
     _k32.OpenProcess.restype = _wt.HANDLE
+    _k32.IsWow64Process.argtypes = [_wt.HANDLE, _ct.POINTER(_wt.BOOL)]
+    _k32.IsWow64Process.restype = _wt.BOOL
     _k32.VirtualAllocEx.argtypes = [
         _wt.HANDLE, _ct.c_void_p, _ct.c_size_t, _wt.DWORD, _wt.DWORD]
     _k32.VirtualAllocEx.restype = _ct.c_void_p
@@ -898,41 +924,26 @@ if IS_WIN:
 
     _swa_addr = _k32.GetProcAddress(
         _k32.GetModuleHandleW("user32.dll"), b"SetWindowDisplayAffinity")
+    _my_pid = os.getpid()
 
-    _reveal_cleared = set()     # HWNDs already cleared this cycle
-
-    def _reveal_scan_and_clear():
-        """Find WDA-protected windows and inject a stub to clear the flag."""
-        cleared = 0
-        @_ct.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
-        def cb(hwnd, _lp):
-            nonlocal cleared
-            if not _u32.IsWindowVisible(hwnd) or _u32.IsIconic(hwnd):
-                return True
-            val = _wt.DWORD()
-            if not _u32.GetWindowDisplayAffinity(hwnd, _ct.byref(val)):
-                return True
-            if val.value not in (_WDA_EXCLUDE, 0x01):
-                return True
-            pid = _wt.DWORD()
-            _u32.GetWindowThreadProcessId(hwnd, _ct.byref(pid))
-            if not pid.value:
-                return True
-            if _reveal_inject(int(hwnd), pid.value):
-                cleared += 1
-            return True
-        _u32.EnumWindows(cb, 0)
-        return cleared
+    _reveal_injected = set()    # PIDs where injection succeeded (skip re-inject)
+    _reveal_fallback = []       # [(hwnd, rect), ...] windows needing PrintWindow
+    _reveal_scanned = 0.0
 
     def _reveal_inject(hwnd, pid):
         """Inject SetWindowDisplayAffinity(hwnd, WDA_NONE) into the target."""
-        if not _swa_addr:
+        if not _swa_addr or pid == _my_pid or pid <= 4:
             return False
         hp = _k32.OpenProcess(_PROCESS_ALL_ACCESS, False, pid)
         if not hp:
+            log("reveal: OpenProcess(%d) failed (err %d)" % (pid, _ct.get_last_error()))
             return False
         try:
-            # x64 shellcode: call SetWindowDisplayAffinity(hwnd, 0) and return
+            is32 = _wt.BOOL()
+            _k32.IsWow64Process(hp, _ct.byref(is32))
+            if is32.value:
+                log("reveal: pid %d is 32-bit, skipping injection" % pid)
+                return False
             code = bytearray()
             code += b"\x48\x83\xEC\x28"                        # sub rsp, 0x28
             code += b"\x48\xB9" + _struct.pack("<Q", hwnd)     # mov rcx, <hwnd>
@@ -946,6 +957,7 @@ if IS_WIN:
             mem = _k32.VirtualAllocEx(
                 hp, None, sz, _MEM_COMMIT | _MEM_RESERVE, _PAGE_EXECUTE_READWRITE)
             if not mem:
+                log("reveal: VirtualAllocEx(%d) failed (err %d)" % (pid, _ct.get_last_error()))
                 return False
             try:
                 written = _ct.c_size_t()
@@ -956,6 +968,8 @@ if IS_WIN:
                 ht = _k32.CreateRemoteThread(hp, None, 0, mem, None, 0,
                                              _ct.byref(tid))
                 if not ht:
+                    log("reveal: CreateRemoteThread(%d) failed (err %d)" % (
+                        pid, _ct.get_last_error()))
                     return False
                 _k32.WaitForSingleObject(ht, 5000)
                 _k32.CloseHandle(ht)
@@ -965,18 +979,108 @@ if IS_WIN:
         finally:
             _k32.CloseHandle(hp)
 
+    def _reveal_scan():
+        """Scan for WDA windows; inject where possible, track the rest for PrintWindow."""
+        global _reveal_fallback, _reveal_scanned
+        injected, fallback = 0, []
+        @_ct.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
+        def cb(hwnd, _lp):
+            nonlocal injected
+            if not _u32.IsWindowVisible(hwnd) or _u32.IsIconic(hwnd):
+                return True
+            val = _wt.DWORD()
+            if not _u32.GetWindowDisplayAffinity(hwnd, _ct.byref(val)):
+                return True
+            if val.value not in (_WDA_EXCLUDE, 0x01):
+                return True
+            pid = _wt.DWORD()
+            _u32.GetWindowThreadProcessId(hwnd, _ct.byref(pid))
+            if not pid.value:
+                return True
+            ok = False
+            try:
+                ok = _reveal_inject(int(hwnd), pid.value)
+            except Exception:
+                pass
+            if ok:
+                injected += 1
+                log("reveal: cleared WDA on hwnd %d (pid %d) via injection" % (hwnd, pid.value))
+            else:
+                r = _wt.RECT()
+                if _u32.GetWindowRect(hwnd, _ct.byref(r)):
+                    fallback.append((int(hwnd), (r.left, r.top, r.right, r.bottom)))
+            return True
+        _u32.EnumWindows(cb, 0)
+        _reveal_fallback = fallback
+        _reveal_scanned = time.monotonic()
+        if fallback:
+            log("reveal: %d window(s) need PrintWindow fallback" % len(fallback))
+        return injected
+
+    def _reveal_printwindow(hwnd, w, h):
+        """Capture one window via PrintWindow -> BGRA numpy array (h, w, 4)."""
+        hdc_scr = _u32.GetDC(None)
+        hdc_mem = _gdi.CreateCompatibleDC(hdc_scr)
+        hbm = _gdi.CreateCompatibleBitmap(hdc_scr, w, h)
+        old = _gdi.SelectObject(hdc_mem, hbm)
+        ok = _u32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT)
+        pixels = None
+        if ok:
+            buf = (_ct.c_ubyte * (w * h * 4))()
+            bi = _struct.pack("iiiHHiiiiii", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+            if _gdi.GetDIBits(hdc_mem, hbm, 0, h, buf, bi, 0):
+                pixels = np.frombuffer(buf, np.uint8).reshape(h, w, 4).copy()
+        _gdi.SelectObject(hdc_mem, old)
+        _gdi.DeleteObject(hbm)
+        _gdi.DeleteDC(hdc_mem)
+        _u32.ReleaseDC(None, hdc_scr)
+        return pixels
+
+    def _reveal_composite(img, geom):
+        """Overlay PrintWindow captures of fallback WDA windows onto img."""
+        global _reveal_fallback, _reveal_scanned
+        now = time.monotonic()
+        if now - _reveal_scanned > 2.0:
+            _reveal_scan()
+        if not _reveal_fallback:
+            return img
+        sh, sw = img.shape[:2]
+        gx, gy = geom["left"], geom["top"]
+        out = img
+        for hwnd, (wl, wt, wr, wb) in _reveal_fallback:
+            ww, wh = wr - wl, wb - wt
+            if ww < 1 or wh < 1:
+                continue
+            xl = max(wl - gx, 0)
+            yt = max(wt - gy, 0)
+            xr = min(wr - gx, sw)
+            yb = min(wb - gy, sh)
+            if xr <= xl or yb <= yt:
+                continue
+            try:
+                pw = _reveal_printwindow(hwnd, ww, wh)
+            except Exception:
+                continue
+            if pw is None:
+                continue
+            sl = xl - (wl - gx)
+            st = yt - (wt - gy)
+            pw_crop = pw[st:st + (yb - yt), sl:sl + (xr - xl)]
+            if out is img:
+                out = img.copy()
+            out[yt:yb, xl:xr] = pw_crop
+        return out
+
     def _reveal_loop(stop):
         while not stop.wait(2.0):
             try:
-                _reveal_scan_and_clear()
+                _reveal_scan()
             except Exception:
                 pass
 
     def _start_reveal():
         global _reveal_stop
-        n = _reveal_scan_and_clear()
-        if n:
-            log("reveal: cleared WDA on %d window(s)" % n)
+        _reveal_scan()
         _reveal_stop = threading.Event()
         t = threading.Thread(target=_reveal_loop, args=(_reveal_stop,),
                              name="reveal-wda", daemon=True)
@@ -1187,6 +1291,8 @@ class ScreenTrack(MediaStreamTrack):
                         changed, prev = prev is None or raw != prev, raw
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
+                        if REVEAL_PROTECTED:
+                            img = _reveal_composite(img, self.geom)
                         frame, black = self._convert(img)
                         if not self._post(self._publish, frame):
                             break
