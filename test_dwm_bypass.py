@@ -257,6 +257,9 @@ def dwm_capture(hwnd, device_ptr, context_ptr):
 
             total_pixels = width * height
             non_black = 0
+            non_white = 0
+            unique_colors = set()
+            samples = []
             for y in range(height):
                 row_start = y * row_pitch
                 for x in range(width):
@@ -264,15 +267,26 @@ def dwm_capture(hwnd, device_ptr, context_ptr):
                     b, g, r, a = data[offset], data[offset+1], data[offset+2], data[offset+3]
                     if b > 0 or g > 0 or r > 0:
                         non_black += 1
+                    if b < 255 or g < 255 or r < 255:
+                        non_white += 1
+                    if len(unique_colors) < 100:
+                        unique_colors.add((r, g, b, a))
+                    if len(samples) < 10 and (y % (height // 10 + 1) == 0) and x == width // 2:
+                        samples.append((x, y, r, g, b, a))
 
-            pct = (non_black / total_pixels * 100) if total_pixels > 0 else 0
+            pct_black = (non_black / total_pixels * 100) if total_pixels > 0 else 0
+            pct_white = (non_white / total_pixels * 100) if total_pixels > 0 else 0
             info = {
                 "width": width,
                 "height": height,
                 "format": desc.Format,
-                "non_black_pct": round(pct, 1),
+                "non_black_pct": round(pct_black, 1),
+                "non_white_pct": round(pct_white, 1),
                 "total_pixels": total_pixels,
                 "non_black_pixels": non_black,
+                "non_white_pixels": non_white,
+                "unique_colors": len(unique_colors),
+                "samples": samples,
             }
             return info, None
         finally:
@@ -484,10 +498,19 @@ def main():
                 else:
                     print(f"    Surface: {info['width']}x{info['height']}  format={info['format']}")
                     print(f"    Non-black pixels: {info['non_black_pixels']}/{info['total_pixels']} ({info['non_black_pct']}%)")
-                    if info['non_black_pct'] > 1:
+                    print(f"    Non-white pixels: {info['non_white_pixels']}/{info['total_pixels']} ({info['non_white_pct']}%)")
+                    print(f"    Unique colors: {info['unique_colors']}")
+                    print(f"    Pixel samples (x, y, R, G, B, A):")
+                    for s in info['samples']:
+                        print(f"      ({s[0]:4d}, {s[1]:4d}) -> R={s[2]:3d} G={s[3]:3d} B={s[4]:3d} A={s[5]:3d}")
+                    if info['unique_colors'] > 10 and info['non_white_pct'] > 1 and info['non_black_pct'] > 1:
                         print("    >>> CAPTURE SUCCESSFUL - Got actual content! <<<")
+                    elif info['non_black_pct'] > 99 and info['non_white_pct'] < 1:
+                        print("    >>> ALL WHITE - Surface exists but no real content <<<")
+                    elif info['non_black_pct'] < 1:
+                        print("    >>> ALL BLACK - No content captured <<<")
                     else:
-                        print("    >>> BLACK - No content captured <<<")
+                        print(f"    >>> PARTIAL - {info['unique_colors']} unique colors <<<")
 
                     # Save to PNG
                     png_path = os.path.join(save_dir, f"dwm_capture_0x{hwnd:08X}.png")
