@@ -829,6 +829,132 @@ IDLE_FPS = 6              # capture rate while nothing on screen changes
 
 
 DXGI_WANTED = IS_WIN          # --capture gdi turns it off
+REVEAL_PROTECTED = IS_WIN     # on by default on Windows; --no-reveal-protected turns it off
+
+# ---------------------------------------------------------------------------
+# Reveal capture-protected windows (PrintWindow compositing)
+# ---------------------------------------------------------------------------
+# DXGI/GDI screen capture respects WDA_EXCLUDEFROMCAPTURE — protected windows
+# appear black.  PrintWindow(PW_RENDERFULLCONTENT) bypasses it: it asks the
+# window to render itself directly, so the content comes through.  When
+# --reveal-protected is on the capture thread composites PrintWindow results
+# on top of the DXGI/GDI frame for every visible WDA window.
+
+if IS_WIN:
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+    import struct as _struct
+
+    _u32 = _ct.WinDLL("user32", use_last_error=True)
+    _gdi = _ct.WinDLL("gdi32", use_last_error=True)
+    _u32.EnumWindows.argtypes = [
+        _ct.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM), _wt.LPARAM]
+    _u32.EnumWindows.restype = _wt.BOOL
+    _u32.GetWindowDisplayAffinity.argtypes = [_wt.HWND, _ct.POINTER(_wt.DWORD)]
+    _u32.GetWindowDisplayAffinity.restype = _wt.BOOL
+    _u32.IsWindowVisible.argtypes = [_wt.HWND]
+    _u32.IsWindowVisible.restype = _wt.BOOL
+    _u32.IsIconic.argtypes = [_wt.HWND]
+    _u32.IsIconic.restype = _wt.BOOL
+    _u32.GetWindowRect.argtypes = [_wt.HWND, _ct.POINTER(_wt.RECT)]
+    _u32.GetWindowRect.restype = _wt.BOOL
+    _u32.PrintWindow.argtypes = [_wt.HWND, _wt.HDC, _wt.UINT]
+    _u32.PrintWindow.restype = _wt.BOOL
+    _u32.GetDC.argtypes = [_wt.HWND]
+    _u32.GetDC.restype = _wt.HDC
+    _u32.ReleaseDC.argtypes = [_wt.HWND, _wt.HDC]
+    _u32.ReleaseDC.restype = _ct.c_int
+    _gdi.CreateCompatibleDC.argtypes = [_wt.HDC]
+    _gdi.CreateCompatibleDC.restype = _wt.HDC
+    _gdi.CreateCompatibleBitmap.argtypes = [_wt.HDC, _ct.c_int, _ct.c_int]
+    _gdi.CreateCompatibleBitmap.restype = _wt.HBITMAP
+    _gdi.SelectObject.argtypes = [_wt.HDC, _wt.HGDIOBJ]
+    _gdi.SelectObject.restype = _wt.HGDIOBJ
+    _gdi.DeleteObject.argtypes = [_wt.HGDIOBJ]
+    _gdi.DeleteObject.restype = _wt.BOOL
+    _gdi.DeleteDC.argtypes = [_wt.HDC]
+    _gdi.DeleteDC.restype = _wt.BOOL
+    _gdi.GetDIBits.argtypes = [
+        _wt.HDC, _wt.HBITMAP, _wt.UINT, _wt.UINT,
+        _ct.c_void_p, _ct.c_void_p, _wt.UINT]
+    _gdi.GetDIBits.restype = _ct.c_int
+    _WDA_EXCLUDE = 0x11
+    _PW_RENDERFULLCONTENT = 0x02
+
+    _reveal_cache = []          # [(hwnd, rect), ...]
+    _reveal_scanned = 0.0       # monotonic time of last scan
+
+    def _reveal_scan():
+        """Enumerate visible, non-minimised windows with WDA_EXCLUDEFROMCAPTURE."""
+        hits = []
+        @_ct.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
+        def cb(hwnd, _lp):
+            if not _u32.IsWindowVisible(hwnd) or _u32.IsIconic(hwnd):
+                return True
+            val = _wt.DWORD()
+            if _u32.GetWindowDisplayAffinity(hwnd, _ct.byref(val)):
+                if val.value in (_WDA_EXCLUDE, 0x01):
+                    r = _wt.RECT()
+                    if _u32.GetWindowRect(hwnd, _ct.byref(r)):
+                        hits.append((int(hwnd), (r.left, r.top, r.right, r.bottom)))
+            return True
+        _u32.EnumWindows(cb, 0)
+        return hits
+
+    def _reveal_printwindow(hwnd, w, h):
+        """Capture one window via PrintWindow → BGRA numpy array (h, w, 4)."""
+        hdc_scr = _u32.GetDC(None)
+        hdc_mem = _gdi.CreateCompatibleDC(hdc_scr)
+        hbm = _gdi.CreateCompatibleBitmap(hdc_scr, w, h)
+        old = _gdi.SelectObject(hdc_mem, hbm)
+        ok = _u32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT)
+        pixels = None
+        if ok:
+            buf = (_ct.c_ubyte * (w * h * 4))()
+            bi = _struct.pack("iiiHHiiiiii", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+            if _gdi.GetDIBits(hdc_mem, hbm, 0, h, buf, bi, 0):
+                pixels = np.frombuffer(buf, np.uint8).reshape(h, w, 4).copy()
+        _gdi.SelectObject(hdc_mem, old)
+        _gdi.DeleteObject(hbm)
+        _gdi.DeleteDC(hdc_mem)
+        _u32.ReleaseDC(None, hdc_scr)
+        return pixels
+
+    def _reveal_composite(img, geom):
+        """Overlay PrintWindow captures of WDA-protected windows onto img."""
+        global _reveal_cache, _reveal_scanned
+        now = time.monotonic()
+        if now - _reveal_scanned > 2.0:
+            _reveal_cache = _reveal_scan()
+            _reveal_scanned = now
+        if not _reveal_cache:
+            return img
+        sh, sw = img.shape[:2]
+        gx, gy = geom["left"], geom["top"]
+        out = img
+        for hwnd, (wl, wt, wr, wb) in _reveal_cache:
+            ww, wh = wr - wl, wb - wt
+            if ww < 1 or wh < 1:
+                continue
+            xl = max(wl - gx, 0)
+            yt = max(wt - gy, 0)
+            xr = min(wr - gx, sw)
+            yb = min(wb - gy, sh)
+            if xr <= xl or yb <= yt:
+                continue
+            try:
+                pw = _reveal_printwindow(hwnd, ww, wh)
+            except Exception:
+                continue
+            if pw is None:
+                continue
+            sl = xl - (wl - gx)
+            st = yt - (wt - gy)
+            pw_crop = pw[st:st + (yb - yt), sl:sl + (xr - xl)]
+            if out is img:
+                out = img.copy()
+            out[yt:yb, xl:xr] = pw_crop
+        return out
 
 
 class DxgiScreen:
@@ -1028,6 +1154,8 @@ class ScreenTrack(MediaStreamTrack):
                         changed, prev = prev is None or raw != prev, raw
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
+                        if REVEAL_PROTECTED:
+                            img = _reveal_composite(img, self.geom)
                         frame, black = self._convert(img)
                         if not self._post(self._publish, frame):
                             break
@@ -3046,6 +3174,10 @@ def parse():
                         "encoder; software = x264; vp8 = the old VP8 encoder")
     p.add_argument("--capture", choices=("auto", "dxgi", "gdi"), default="auto",
                    help="Windows screen capture: DXGI (fast, GPU) with GDI fallback, or GDI only")
+    p.add_argument("--reveal-protected", action=argparse.BooleanOptionalAction, default=True,
+                   help="show capture-protected windows (WDA_EXCLUDEFROMCAPTURE) in the "
+                        "stream via PrintWindow compositing (on by default; "
+                        "--no-reveal-protected to disable, Windows only)")
     p.add_argument("--turn-tcp", action="store_true",
                    help="reach the TURN server over TCP (try this if this host's network "
                         "blocks or throttles UDP, so viewers get stuck on 'Connecting')")
@@ -3565,8 +3697,9 @@ def main():
         pass
 
     tune_encoders(args.max_bitrate)
-    global DXGI_WANTED
+    global DXGI_WANTED, REVEAL_PROTECTED
     DXGI_WANTED = IS_WIN and args.capture != "gdi"
+    REVEAL_PROTECTED = IS_WIN and args.reveal_protected
     print("[host] choosing the video encoder…", flush=True)
     for note in select_video_encoder(args.encoder):
         log("video: " + note)
@@ -3586,6 +3719,9 @@ def main():
     print("   video    : %s%s" % (VIDEO["label"], ", %.1f ms/frame (720p test)" % VIDEO["ms"] if "ms" in VIDEO else ""))
     print("   capture  : %s" % ("DXGI (GPU) when available, else GDI" if DXGI_WANTED
                                else "GDI" if IS_WIN else "macOS screen capture"))
+    if IS_WIN:
+        print("   reveal   : %s" % ("capture-protected windows visible (--no-reveal-protected to disable)"
+                                    if REVEAL_PROTECTED else "off (--reveal-protected to enable)"))
     print("   audio    : %s" % (args.audio_source if args.audio else "off"))
     print("   control  : %s" % ("VIEW ONLY" if args.view_only else "mouse + keyboard"))
     if args.no_files:
@@ -3602,6 +3738,9 @@ def main():
         print("   WARNING  : --files-browse lets anyone with the password read ANY file on")
         print("              this machine. Don't use it in a session you share with others.")
     print("=" * 60, flush=True)
+
+    if REVEAL_PROTECTED:
+        log("reveal: protected windows will be captured via PrintWindow compositing")
 
     try:
         while True:
