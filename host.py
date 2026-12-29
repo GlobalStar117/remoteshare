@@ -852,6 +852,8 @@ if IS_WIN:
 
     _u32 = _ct.WinDLL("user32", use_last_error=True)
     _k32 = _ct.WinDLL("kernel32", use_last_error=True)
+    _dwm = _ct.WinDLL("dwmapi", use_last_error=True)
+    _dwm.DwmFlush.restype = _ct.c_long
     _u32.EnumWindows.argtypes = [
         _ct.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM), _wt.LPARAM]
     _u32.EnumWindows.restype = _wt.BOOL
@@ -941,6 +943,7 @@ if IS_WIN:
     _u32.GetWindowRect.argtypes = [_wt.HWND, _ct.POINTER(_wt.RECT)]
     _u32.GetWindowRect.restype = _wt.BOOL
     _SRCCOPY = 0x00CC0020
+    _CAPTUREBLT = 0x40000000
 
     class _BITMAPINFOHEADER(_ct.Structure):
         _fields_ = [("biSize", _wt.DWORD), ("biWidth", _ct.c_long),
@@ -1132,7 +1135,7 @@ if IS_WIN:
             hdc_mem = _gdi32.CreateCompatibleDC(hdc)
             bmp = _gdi32.CreateCompatibleBitmap(hdc, w, h)
             old = _gdi32.SelectObject(hdc_mem, bmp)
-            _gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc, x, y, _SRCCOPY)
+            _gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc, x, y, _SRCCOPY | _CAPTUREBLT)
             bmi = _BITMAPINFOHEADER()
             bmi.biSize = _ct.sizeof(bmi)
             bmi.biWidth = w
@@ -1173,11 +1176,18 @@ if IS_WIN:
         return found
 
     def _reveal_cycle():
-        """Toggle WDA off → capture window content → restore WDA.
-        Other capture tools only see the unprotected window for ~50 ms."""
+        """Toggle WDA off → capture → restore, synchronized with DwmFlush.
+        DwmFlush waits for the current frame to present, then we have ~16ms
+        before the next frame.  Other capture tools (Zoom etc.) are unlikely
+        to see the unprotected content in that narrow window."""
         windows = _reveal_find_wda()
         if not windows:
             return
+        # Wait for current DWM frame to finish — other tools got their capture
+        try:
+            _dwm.DwmFlush()
+        except Exception:
+            pass
         cleared = []
         for hwnd, pid, rect in windows:
             try:
@@ -1187,7 +1197,8 @@ if IS_WIN:
                 pass
         if not cleared:
             return
-        time.sleep(0.05)
+        # Minimal sleep: just enough for DWM to pick up the WDA change
+        time.sleep(0.002)
         cache = {}
         for hwnd, pid, (sx, sy, sw, sh) in cleared:
             if sw > 0 and sh > 0:
@@ -1196,6 +1207,7 @@ if IS_WIN:
                     nz = int(pixels[:, :, :3].any(axis=2).sum())
                     if nz > (sw * sh) // 20:
                         cache[hwnd] = (sx, sy, sw, sh, pixels)
+        # Restore WDA immediately
         for hwnd, pid, _ in cleared:
             try:
                 _reveal_inject(hwnd, pid, wda=_WDA_EXCLUDE)
@@ -1451,6 +1463,9 @@ class ScreenTrack(MediaStreamTrack):
                         raw = shot.raw
                         img = np.frombuffer(raw, np.uint8).reshape(shot.height, shot.width, 4)
                         changed, prev = prev is None or raw != prev, raw
+                    if REVEAL_PROTECTED and _reveal_cache:
+                        img = _reveal_composite(img, self.geom)
+                        changed = True
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
                         frame, black = self._convert(img)
