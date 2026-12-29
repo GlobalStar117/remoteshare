@@ -1176,50 +1176,9 @@ if IS_WIN:
         return found
 
     def _reveal_cycle():
-        """Toggle WDA off → capture → restore, synchronized with DwmFlush.
-        DwmFlush waits for the current frame to present, then we have ~16ms
-        before the next frame.  Other capture tools (Zoom etc.) are unlikely
-        to see the unprotected content in that narrow window."""
-        windows = _reveal_find_wda()
-        if not windows:
-            return
-        # Wait for current DWM frame to finish — other tools got their capture
-        try:
-            _dwm.DwmFlush()
-        except Exception:
-            pass
-        cleared = []
-        for hwnd, pid, rect in windows:
-            try:
-                if _reveal_inject(hwnd, pid, wda=0):
-                    cleared.append((hwnd, pid, rect))
-            except Exception:
-                pass
-        if not cleared:
-            return
-        # Minimal sleep: just enough for DWM to pick up the WDA change
-        time.sleep(0.002)
-        cache = {}
-        for hwnd, pid, (sx, sy, sw, sh) in cleared:
-            if sw > 0 and sh > 0:
-                pixels = _reveal_capture_region(sx, sy, sw, sh)
-                if pixels is not None:
-                    nz = int(pixels[:, :, :3].any(axis=2).sum())
-                    if nz > (sw * sh) // 20:
-                        cache[hwnd] = (sx, sy, sw, sh, pixels)
-        # Restore WDA immediately
-        for hwnd, pid, _ in cleared:
-            try:
-                _reveal_inject(hwnd, pid, wda=_WDA_EXCLUDE)
-            except Exception:
-                pass
-        if cache:
-            with _reveal_cache_lock:
-                _reveal_cache.clear()
-                _reveal_cache.update(cache)
-            if len(cache) != len(getattr(_reveal_cycle, '_prev', {})):
-                log("reveal: captured %d protected window(s)" % len(cache))
-            _reveal_cycle._prev = cache
+        """Disabled: WDA toggle is visible to other sharing tools.
+        Kept as a no-op so the background thread doesn't break."""
+        pass
 
     def _reveal_composite(img, geom):
         """Overlay cached protected-window content onto a captured frame."""
@@ -1463,12 +1422,6 @@ class ScreenTrack(MediaStreamTrack):
                         raw = shot.raw
                         img = np.frombuffer(raw, np.uint8).reshape(shot.height, shot.width, 4)
                         changed, prev = prev is None or raw != prev, raw
-                    if REVEAL_PROTECTED and _reveal_cache:
-                        try:
-                            img = _reveal_composite(img, self.geom)
-                            changed = True
-                        except Exception:
-                            pass
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
                         frame, black = self._convert(img)
