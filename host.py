@@ -897,7 +897,22 @@ if IS_WIN:
     _k32.GetModuleHandleW.restype = _wt.HMODULE
     _k32.GetProcAddress.argtypes = [_wt.HMODULE, _ct.c_char_p]
     _k32.GetProcAddress.restype = _ct.c_void_p
+    _k32.OpenThread.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
+    _k32.OpenThread.restype = _wt.HANDLE
+    _k32.QueueUserAPC.argtypes = [_ct.c_void_p, _wt.HANDLE, _ct.c_void_p]
+    _k32.QueueUserAPC.restype = _wt.BOOL
 
+    _ntdll = _ct.WinDLL("ntdll", use_last_error=True)
+    _NtCreateThreadEx = getattr(_ntdll, "NtCreateThreadEx", None)
+    if _NtCreateThreadEx:
+        _NtCreateThreadEx.argtypes = [
+            _ct.POINTER(_wt.HANDLE), _wt.DWORD, _ct.c_void_p,
+            _wt.HANDLE, _ct.c_void_p, _ct.c_void_p, _wt.DWORD,
+            _ct.c_size_t, _ct.c_size_t, _ct.c_size_t, _ct.c_void_p]
+        _NtCreateThreadEx.restype = _ct.c_long  # NTSTATUS
+
+    _THREAD_ALL_ACCESS = 0x001FFFFF
+    _THREAD_SET_CONTEXT = 0x0010
     _swa_addr = _k32.GetProcAddress(
         _k32.GetModuleHandleW("user32.dll"), b"SetWindowDisplayAffinity")
     _my_pid = os.getpid()
@@ -921,8 +936,45 @@ if IS_WIN:
             pass
         return False
 
+    def _reveal_thread_ids(pid):
+        """Return thread IDs of a process (for APC injection)."""
+        import ctypes as _c2
+        TH32CS_SNAPTHREAD = 0x00000004
+        class THREADENTRY32(_c2.Structure):
+            _fields_ = [("dwSize", _wt.DWORD), ("cntUsage", _wt.DWORD),
+                         ("th32ThreadID", _wt.DWORD), ("th32OwnerProcessID", _wt.DWORD),
+                         ("tpBasePri", _c2.c_long), ("tpDeltaPri", _c2.c_long),
+                         ("dwFlags", _wt.DWORD)]
+        snap = _k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+        if snap == _wt.HANDLE(-1).value or snap == -1:
+            return []
+        tids = []
+        try:
+            te = THREADENTRY32()
+            te.dwSize = _c2.sizeof(te)
+            if _k32.Thread32First(snap, _c2.byref(te)):
+                while True:
+                    if te.th32OwnerProcessID == pid:
+                        tids.append(te.th32ThreadID)
+                    if not _k32.Thread32Next(snap, _c2.byref(te)):
+                        break
+        finally:
+            _k32.CloseHandle(snap)
+        return tids
+
+    _k32.CreateToolhelp32Snapshot = _k32["CreateToolhelp32Snapshot"]
+    _k32.CreateToolhelp32Snapshot.argtypes = [_wt.DWORD, _wt.DWORD]
+    _k32.CreateToolhelp32Snapshot.restype = _wt.HANDLE
+    _k32.Thread32First = _k32["Thread32First"]
+    _k32.Thread32First.argtypes = [_wt.HANDLE, _ct.c_void_p]
+    _k32.Thread32First.restype = _wt.BOOL
+    _k32.Thread32Next = _k32["Thread32Next"]
+    _k32.Thread32Next.argtypes = [_wt.HANDLE, _ct.c_void_p]
+    _k32.Thread32Next.restype = _wt.BOOL
+
     def _reveal_inject(hwnd, pid):
-        """Inject SetWindowDisplayAffinity(hwnd, WDA_NONE) into the target."""
+        """Inject SetWindowDisplayAffinity(hwnd, WDA_NONE) into the target.
+        Tries: NtCreateThreadEx → CreateRemoteThread → QueueUserAPC."""
         if not _swa_addr or pid == _my_pid or pid <= 4:
             return False
         if pid in _reveal_skip_pids:
@@ -963,14 +1015,66 @@ if IS_WIN:
                 if not _k32.WriteProcessMemory(hp, mem, bytes(code), sz,
                                                _ct.byref(written)):
                     _reveal_skip_pids.add(pid)
+                    log("reveal: can't write to pid %d (err %d), skipping" % (pid, _ct.get_last_error()))
                     return False
-                tid = _wt.DWORD()
-                ht = _k32.CreateRemoteThread(hp, None, 0, mem, None, 0,
-                                             _ct.byref(tid))
+                # --- Method 1: NtCreateThreadEx (ntdll native API) ---
+                ht = None
+                if _NtCreateThreadEx:
+                    th = _wt.HANDLE()
+                    status = _NtCreateThreadEx(
+                        _ct.byref(th), _THREAD_ALL_ACCESS, None, hp,
+                        mem, None, 0, 0, 0, 0, None)
+                    if status == 0 and th.value:
+                        ht = th.value
+                        log("reveal: NtCreateThreadEx succeeded for pid %d" % pid)
+                    else:
+                        log("reveal: NtCreateThreadEx failed for pid %d (NTSTATUS 0x%08X)" % (pid, status & 0xFFFFFFFF))
+                # --- Method 2: CreateRemoteThread (Win32) ---
+                if not ht:
+                    tid = _wt.DWORD()
+                    ht = _k32.CreateRemoteThread(hp, None, 0, mem, None, 0,
+                                                 _ct.byref(tid))
+                    if ht:
+                        log("reveal: CreateRemoteThread succeeded for pid %d" % pid)
+                    else:
+                        log("reveal: CreateRemoteThread failed for pid %d (err %d)" % (pid, _ct.get_last_error()))
+                # --- Method 3: QueueUserAPC on target threads ---
+                if not ht:
+                    apc_code = bytearray()
+                    apc_code += b"\x48\x83\xEC\x28"                          # sub rsp, 0x28
+                    apc_code += b"\x31\xD2"                                   # xor edx, edx
+                    apc_code += b"\x48\xB8" + _struct.pack("<Q", _swa_addr)   # mov rax, <addr>
+                    apc_code += b"\xFF\xD0"                                   # call rax
+                    apc_code += b"\x48\x83\xC4\x28"                          # add rsp, 0x28
+                    apc_code += b"\xC3"                                       # ret
+                    apc_sz = len(apc_code)
+                    apc_mem = _k32.VirtualAllocEx(
+                        hp, None, apc_sz, _MEM_COMMIT | _MEM_RESERVE,
+                        _PAGE_EXECUTE_READWRITE)
+                    if apc_mem:
+                        _k32.WriteProcessMemory(hp, apc_mem, bytes(apc_code),
+                                                apc_sz, _ct.byref(written))
+                        queued = False
+                        for t_id in _reveal_thread_ids(pid):
+                            ht2 = _k32.OpenThread(_THREAD_SET_CONTEXT, False, t_id)
+                            if ht2:
+                                ok = _k32.QueueUserAPC(apc_mem, ht2,
+                                                       _ct.c_void_p(hwnd))
+                                _k32.CloseHandle(ht2)
+                                if ok:
+                                    log("reveal: APC queued on tid %d (pid %d)" % (t_id, pid))
+                                    queued = True
+                                    break
+                        if queued:
+                            import time as _t2
+                            _t2.sleep(0.3)
+                            _k32.VirtualFreeEx(hp, apc_mem, 0, _MEM_RELEASE)
+                            return True
+                        else:
+                            log("reveal: APC failed for pid %d, skipping" % pid)
+                            _k32.VirtualFreeEx(hp, apc_mem, 0, _MEM_RELEASE)
                 if not ht:
                     _reveal_skip_pids.add(pid)
-                    log("reveal: can't inject pid %d (err %d), skipping" % (
-                        pid, _ct.get_last_error()))
                     return False
                 _k32.WaitForSingleObject(ht, 5000)
                 _k32.CloseHandle(ht)
