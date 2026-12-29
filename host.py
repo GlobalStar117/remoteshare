@@ -1451,9 +1451,6 @@ class ScreenTrack(MediaStreamTrack):
                         raw = shot.raw
                         img = np.frombuffer(raw, np.uint8).reshape(shot.height, shot.width, 4)
                         changed, prev = prev is None or raw != prev, raw
-                    if REVEAL_PROTECTED and _reveal_cache:
-                        img = _reveal_composite(img, self.geom)
-                        changed = True
                     if changed or (self.max_width, self.fps) != size:
                         size, last_change = (self.max_width, self.fps), now
                         frame, black = self._convert(img)
